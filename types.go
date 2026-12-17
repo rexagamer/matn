@@ -1,5 +1,23 @@
 package matn
 
+// FuzzyMode controls typo tolerance during query evaluation.
+type FuzzyMode uint8
+
+const (
+	// FuzzyAuto applies length-based edit distance limits:
+	// 0 for 1-3 runes, 1 for 4-6 runes, and 2 for 7+ runes.
+	FuzzyAuto FuzzyMode = iota
+
+	// FuzzyOff disables fuzzy matching and evaluates exact terms only.
+	FuzzyOff
+
+	// FuzzyMax1 allows at most 1 edit distance for terms of length 3+ runes.
+	FuzzyMax1
+
+	// FuzzyMax2 allows at most 2 edit distances for terms of length 4+ runes.
+	FuzzyMax2
+)
+
 // Document represents a single record passed to Index.AddBatch.
 type Document struct {
 	ID   string
@@ -18,8 +36,15 @@ type SearchOptions struct {
 	// A zero or negative value defaults to 10.
 	Limit int
 
-	// MatchAll requires every analyzed query term to appear in a matching
-	// document (AND semantics) when true. By default (false), documents
-	// matching any term are returned and ranked by BM25 (OR semantics).
+	// MatchAll requires every analyzed query term (or one of its fuzzy/prefix
+	// expansions) to appear in a matching document (AND semantics) when true.
+	// By default (false), documents matching any term are ranked via OR semantics.
 	MatchAll bool
+
+	// Fuzzy configures typo tolerance. The zero value is FuzzyAuto.
+	Fuzzy FuzzyMode
+
+	// DisablePrefix turns off automatic prefix expansion on the final analyzed
+	// query term (search-as-you-type behavior).
+	DisablePrefix bool
 }

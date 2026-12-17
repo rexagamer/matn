@@ -1,5 +1,6 @@
 // Package matn provides a zero-dependency, concurrency-safe embedded full-text
-// search engine with native Persian and English text normalization and BM25 ranking.
+// search engine with native Persian and English normalization, BM25 ranking,
+// fuzzy typo tolerance, and prefix autocomplete.
 package matn
 
 import (
@@ -8,7 +9,10 @@ import (
 	"github.com/rexagamer/matn/internal/rank"
 )
 
-const defaultSearchLimit = 10
+const (
+	defaultSearchLimit  = 10
+	defaultSuggestLimit = 5
+)
 
 // ErrEmptyID is returned when attempting to index a document with an empty ID.
 var ErrEmptyID = index.ErrEmptyID
@@ -63,12 +67,23 @@ func (idx *Index) Count() int {
 	return idx.core.Count()
 }
 
+// Suggest returns up to limit indexed terms matching the prefix of the final
+// analyzed token in prefix, ordered by document frequency for autocomplete UIs.
+// A zero or negative limit defaults to 5.
+func (idx *Index) Suggest(prefix string, limit int) []string {
+	if limit <= 0 {
+		limit = defaultSuggestLimit
+	}
+	return idx.core.Suggest(prefix, limit)
+}
+
 // Search queries the index and returns matching documents sorted by descending
-// BM25 score. Passing nil for opts uses default settings (OR mode, limit 10).
+// relevance score. Passing nil for opts uses default zero-config settings
+// (OR mode, FuzzyAuto, last-term prefix expansion enabled, limit 10).
 func (idx *Index) Search(query string, opts *SearchOptions) []Hit {
 	params := index.SearchParams{
-		Limit:    defaultSearchLimit,
-		MatchAll: false,
+		Limit: defaultSearchLimit,
+		Fuzzy: index.FuzzyAuto,
 	}
 
 	if opts != nil {
@@ -76,6 +91,8 @@ func (idx *Index) Search(query string, opts *SearchOptions) []Hit {
 			params.Limit = opts.Limit
 		}
 		params.MatchAll = opts.MatchAll
+		params.Fuzzy = toInternalFuzzyMode(opts.Fuzzy)
+		params.DisablePrefix = opts.DisablePrefix
 	}
 
 	scored := idx.core.Search(query, params)
@@ -91,4 +108,17 @@ func (idx *Index) Search(query string, opts *SearchOptions) []Hit {
 		}
 	}
 	return hits
+}
+
+func toInternalFuzzyMode(mode FuzzyMode) index.FuzzyMode {
+	switch mode {
+	case FuzzyOff:
+		return index.FuzzyOff
+	case FuzzyMax1:
+		return index.FuzzyMax1
+	case FuzzyMax2:
+		return index.FuzzyMax2
+	default:
+		return index.FuzzyAuto
+	}
 }

@@ -2,23 +2,30 @@ package matn_test
 
 import (
 	"fmt"
+	"reflect"
 	"testing"
 
 	"github.com/rexagamer/matn"
 )
 
-func TestShopEndToEnd(t *testing.T) {
+func newShopTestIndex(t testing.TB) *matn.Index {
+	t.Helper()
 	idx := matn.New()
 
 	err := idx.AddBatch([]matn.Document{
-		{ID: "101", Text: "گوشی موبایل سامسونگ گلکسی S24 اولترا"},
-		{ID: "102", Text: "گوشی موبایل اپل آیفون ۱۵ پرومکس"},
+		{ID: "101", Text: "گوشی موبایل سامسونگ گلکسی S24 اولترا 256 گیگابایت"},
+		{ID: "102", Text: "گوشی موبایل اپل آیفون ۱۵ پرومکس حافظه ۵۱۲ گیگ"},
 		{ID: "103", Text: "قاب سیلیکونی گوشی‌های سامسونگ"},
-		{ID: "104", Text: "لپ‌تاپ مک‌بوک ایر مناسب برنامه‌نویسی"},
+		{ID: "104", Text: "لپ‌تاپ مک‌بوک ایر M3 مناسب برنامه‌نویسی"},
 	})
 	if err != nil {
 		t.Fatalf("AddBatch failed: %v", err)
 	}
+	return idx
+}
+
+func TestShopEndToEnd(t *testing.T) {
+	idx := newShopTestIndex(t)
 
 	if idx.Count() != 4 {
 		t.Fatalf("Count() = %d, want 4", idx.Count())
@@ -63,6 +70,47 @@ func TestShopEndToEnd(t *testing.T) {
 	}
 }
 
+func TestFuzzyAndPrefixEndToEnd(t *testing.T) {
+	idx := newShopTestIndex(t)
+
+	// 1-edit typo paired with an exact term should still rank the full match first.
+	if hits := idx.Search("موبایل سامسنگ", nil); len(hits) == 0 || hits[0].ID != "101" {
+		t.Errorf("fuzzy typo search returned %+v, want top ID 101", hits)
+	}
+
+	// 2-edit typo on a 7-rune word matches under FuzzyAuto.
+	if hits := idx.Search("گیکابای", nil); len(hits) == 0 || hits[0].ID != "101" {
+		t.Errorf("two-edit fuzzy search returned %+v, want top ID 101", hits)
+	}
+
+	// Search-as-you-type prefix on the final query term matches in AND mode.
+	prefixHits := idx.Search("گوشی سامس", &matn.SearchOptions{MatchAll: true})
+	if len(prefixHits) != 2 {
+		t.Errorf("prefix AND search returned %+v, want 2 hits (101 and 103)", prefixHits)
+	}
+
+	// Turning off fuzzy matching rejects typos.
+	if hits := idx.Search("سامسنگ", &matn.SearchOptions{Fuzzy: matn.FuzzyOff}); len(hits) != 0 {
+		t.Errorf("expected no hits with FuzzyOff, got %+v", hits)
+	}
+
+	// Turning off both fuzzy and prefix matching rejects incomplete prefixes.
+	if hits := idx.Search("سامس", &matn.SearchOptions{Fuzzy: matn.FuzzyOff, DisablePrefix: true}); len(hits) != 0 {
+		t.Errorf("expected no hits with FuzzyOff and DisablePrefix, got %+v", hits)
+	}
+
+	// Autocomplete suggestions are normalized and ordered by document frequency.
+	if got := idx.Suggest("سا", 5); !reflect.DeepEqual(got, []string{"سامسونگ"}) {
+		t.Errorf("Suggest(\"سا\") = %#v, want [\"سامسونگ\"]", got)
+	}
+	if got := idx.Suggest("گوشي", 5); !reflect.DeepEqual(got, []string{"گوشی"}) {
+		t.Errorf("Suggest(\"گوشي\") = %#v, want [\"گوشی\"]", got)
+	}
+	if got := idx.Suggest("م", 5); len(got) == 0 || got[0] != "موبایل" {
+		t.Errorf("Suggest(\"م\") = %#v, want \"موبایل\" ranked first", got)
+	}
+}
+
 func TestFunctionalOptions(t *testing.T) {
 	idx := matn.New(
 		matn.WithBM25(1.5, 0.5),
@@ -76,7 +124,7 @@ func TestFunctionalOptions(t *testing.T) {
 	}
 }
 
-func BenchmarkSearch10k(b *testing.B) {
+func newBenchIndex10k() *matn.Index {
 	idx := matn.New()
 	brands := []string{"سامسونگ", "اپل", "شیائومی", "لنوو", "ایسوس", "سونی"}
 	types := []string{"گوشی موبایل", "لپ‌تاپ", "هدفون بلوتوثی", "ساعت هوشمند", "تبلت", "شارژر فست"}
@@ -91,9 +139,31 @@ func BenchmarkSearch10k(b *testing.B) {
 		)
 		_ = idx.Add(id, text)
 	}
+	return idx
+}
 
+func BenchmarkSearch10kExact(b *testing.B) {
+	idx := newBenchIndex10k()
+	opts := &matn.SearchOptions{Limit: 10, Fuzzy: matn.FuzzyOff, DisablePrefix: true}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = idx.Search("گوشي سامسونگ حافظه 256", &matn.SearchOptions{Limit: 10})
+		_ = idx.Search("گوشي سامسونگ حافظه 256", opts)
+	}
+}
+
+func BenchmarkSearch10kFuzzyTypo(b *testing.B) {
+	idx := newBenchIndex10k()
+	opts := &matn.SearchOptions{Limit: 10}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = idx.Search("گوشي سامسنگ حافظه 256", opts)
+	}
+}
+
+func BenchmarkSuggest10k(b *testing.B) {
+	idx := newBenchIndex10k()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = idx.Suggest("سام", 5)
 	}
 }

@@ -1,4 +1,5 @@
-// Command shop demonstrates indexing and searching a Persian/English product catalog with matn.
+// Command shop demonstrates indexing, typo-tolerant search, search-as-you-type,
+// and autocomplete suggestions on a Persian/English product catalog with matn.
 package main
 
 import (
@@ -28,10 +29,17 @@ func main() {
 
 	fmt.Printf("Indexed products: %d\n\n", idx.Count())
 
+	// Demonstrate autocomplete suggestions.
+	for _, prefix := range []string{"سا", "گ", "م"} {
+		fmt.Printf("Suggest(%q) -> %v\n", prefix, idx.Suggest(prefix, 5))
+	}
+	fmt.Println()
+
 	queries := []string{
-		"گوشي سامسونگ",        // Arabic Yeh variant
+		"گوشي سامسنگ",         // Arabic Yeh + 1-edit typo
+		"گیکابای",             // 2-edit typo on a 7-rune query term
+		"گوشی سامس",           // Search-as-you-type prefix on the last term
 		"ایفون15",             // Alef without madda + attached digits
-		"قاب گوشی ها",         // Space instead of ZWNJ
 		"برنامه نویسی مک بوک", // Spaces instead of ZWNJ
 	}
 
@@ -44,9 +52,9 @@ func main() {
 		fmt.Println()
 	}
 
-	// Demonstrate strict AND search.
-	fmt.Println(`Strict AND query: "گوشی سامسونگ"`)
-	andHits := idx.Search("گوشی سامسونگ", &matn.SearchOptions{MatchAll: true})
+	// Demonstrate strict AND search combined with prefix expansion.
+	fmt.Println(`AND + prefix query: "گوشی سامس"`)
+	andHits := idx.Search("گوشی سامس", &matn.SearchOptions{MatchAll: true})
 	for _, h := range andHits {
 		fmt.Printf("  [%s] (score: %.3f) -> %s\n", h.ID, h.Score, products[h.ID])
 	}

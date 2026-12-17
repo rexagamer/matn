@@ -41,17 +41,21 @@ func (m BM25) IDF(docFreq, totalDocs int) float64 {
 	return math.Log(1.0 + (n-df+0.5)/(df+0.5))
 }
 
+// TFNorm returns the term-frequency saturation and document-length
+// normalization factor of BM25, without the IDF multiplier.
+func (m BM25) TFNorm(tf, docLen int, avgDocLen float64) float64 {
+	if tf <= 0 || avgDocLen <= 0 {
+		return 0
+	}
+	tfF := float64(tf)
+	normLen := float64(docLen) / avgDocLen
+	return (tfF * (m.K1 + 1.0)) / (tfF + m.K1*(1.0-m.B+m.B*normLen))
+}
+
 // TermScore returns the BM25 contribution of a single query term for a document.
 func (m BM25) TermScore(tf, df, docLen, totalDocs int, avgDocLen float64) float64 {
 	if tf <= 0 || df <= 0 || totalDocs <= 0 || avgDocLen <= 0 {
 		return 0
 	}
-
-	idf := m.IDF(df, totalDocs)
-	tfF := float64(tf)
-	normLen := float64(docLen) / avgDocLen
-
-	numerator := tfF * (m.K1 + 1.0)
-	denominator := tfF + m.K1*(1.0-m.B+m.B*normLen)
-	return idf * (numerator / denominator)
+	return m.IDF(df, totalDocs) * m.TFNorm(tf, docLen, avgDocLen)
 }
