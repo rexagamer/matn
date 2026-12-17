@@ -1,36 +1,175 @@
 # matn
 
-[![CI](https://github.com/rexagamer/matn/actions/workflows/ci.yml/badge.svg)](https://github.com/rexagamer/matn/actions/workflows/ci.yml)
-[![Go Reference](https://pkg.go.dev/badge/github.com/rexagamer/matn.svg)](https://pkg.go.dev/github.com/rexagamer/matn)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+<p align="center">
+  <h1 align="center">matn</h1>
+  <p align="center">
+    <strong>A fast, zero-dependency Persian & English full-text search engine for Go.</strong>
+    <br>
+    Embedded. Concurrency-safe. Developer-friendly.
+  </p>
+</p>
 
-**`matn`** is a zero-dependency, concurrency-safe, embedded full-text search engine for Go with native **Persian** and **English** support.
+<p align="center">
+  <a href="https://github.com/rexagamer/matn/releases">
+    <img src="https://img.shields.io/github/v/release/rexagamer/matn?style=flat-square&color=blue" alt="Latest Release">
+  </a>
+  <a href="https://pkg.go.dev/github.com/rexagamer/matn">
+    <img src="https://pkg.go.dev/badge/github.com/rexagamer/matn.svg" alt="Go Reference">
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/github/license/rexagamer/matn?style=flat-square" alt="License">
+  </a>
+  <a href="https://github.com/rexagamer/matn/actions">
+    <img src="https://img.shields.io/github/actions/workflow/status/rexagamer/matn/ci.yml?style=flat-square&label=CI" alt="CI">
+  </a>
+  <a href="https://github.com/rexagamer/matn/stargazers">
+    <img src="https://img.shields.io/github/stars/rexagamer/matn?style=flat-square" alt="GitHub Stars">
+  </a>
+  <a href="https://go.dev">
+    <img src="https://img.shields.io/badge/Go-1.22%2B-00ADD8?style=flat-square&logo=go" alt="Go Version">
+  </a>
+</p>
 
-Think of it as *SQLite for full-text search* when you want fast, typo-tolerant Persian/English search inside your application without deploying and operating an external search cluster.
+<p align="center">
+  <a href="#overview">Overview</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#installation">Installation</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#cli">CLI</a> ·
+  <a href="#http-api">HTTP API</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#architecture">Architecture</a>
+</p>
 
 ---
+
+## Overview
+
+**matn** is an embedded full-text search engine written in Go, designed for applications that need fast and reliable search without depending on external search services.
+
+Built with native Persian and English text analysis, it provides a complete search pipeline — from text normalization and tokenization to indexing, fuzzy matching, ranking, and persistent storage.
+
+Unlike distributed search platforms, matn runs directly inside your Go application or as a standalone binary. It requires no external database, search server, or third-party Go dependencies.
+
+### Why matn?
+
+- **No external dependencies:** Built entirely with the Go standard library.
+- **Persian-first search:** Handles common Persian and Arabic character differences and Unicode normalization.
+- **Embedded architecture:** Search directly from your Go application.
+- **Relevance-based ranking:** BM25 and multi-field BM25F scoring.
+- **Typo tolerance:** Fuzzy matching for imperfect queries.
+- **Persistent indexes:** Save and restore indexes using a compact binary format.
+- **Production-oriented design:** Concurrency-safe operations and crash-safe persistence.
+- **Multiple interfaces:** Go library, command-line interface, and HTTP JSON API.
 
 ## Features
 
-- **Zero External Dependencies:** Built strictly on the Go standard library (`go.mod` has no third-party requirements).
-- **Zero-Config Defaults:** Bilingual normalization, stop-word filtering, adaptive typo tolerance, prefix search, and BM25 ranking work out of the box.
-- **Native Persian + English Analysis:** Handles Arabic letter variants (`ي`, `ك`, `ة`, `أ`, `إ`, `آ`), Persian/Arabic numerals (`۰-۹`, `٠-٩`), diacritics, kashida, ZWNJ (`\u200c`), and Persian/Latin-digit script boundaries.
-- **Typo Tolerance (Fuzzy Search):** Rune-aware Levenshtein distance backed by a metric **BK-Tree** with adaptive edit-distance thresholds (`FuzzyAuto`).
-- **Search-as-You-Type & Autocomplete:** Rune **Trie** with document-frequency ranking for last-term prefix matching and `Suggest(prefix, limit)`.
-- **Accurate Relevance Scoring:** Okapi **BM25** with non-negative IDF smoothing, **Disjunction Max** scoring, and union-DF IDF to prevent rare typos from outranking exact matches.
-- **Concurrency-Safe:** Safe for concurrent reads and serialized writes via `sync.RWMutex`, with text analysis performed outside the lock.
+### 1. Persian & English Text Analysis
 
----
+A dedicated text-processing pipeline prepares documents and queries for consistent indexing and searching.
+
+- Arabic-to-Persian character normalization:
+  - `ي` and `ى` → `ی`
+  - `ك` → `ک`
+  - `ة` → `ه`
+  - `ؤ` → `و`
+  - `إ`, `أ`, and `آ` → `ا`
+- Persian and Arabic digit normalization to Latin digits.
+- Zero-width non-joiner (ZWNJ) handling.
+- Diacritic and kashida removal.
+- Tokenization with rune-aware processing.
+- Optional Persian and English stop-word filtering.
+
+### 2. Advanced Search
+
+- **Exact matching:** Efficient inverted-index lookup.
+- **Fuzzy matching:** Typo-tolerant search using Levenshtein distance.
+- **Prefix matching:** Expand incomplete query terms.
+- **Phrase search:** Support for positional term matching.
+- **Boolean search:** AND and OR matching modes.
+- **Field-scoped search:** Restrict queries to selected fields.
+- **Autocomplete:** Prefix-based suggestions ranked by document frequency.
+
+### 3. BM25 & BM25F Ranking
+
+matn uses relevance scoring to return more useful results instead of relying on simple keyword frequency.
+
+- BM25-based relevance scoring.
+- Multi-field BM25F ranking.
+- Configurable field weights.
+- Configurable ranking parameters.
+- Query expansion support.
+- Top-K result selection using a min-heap.
+
+### 4. Fuzzy Matching & Data Structures
+
+- Rune-safe Levenshtein distance.
+- BK-Tree for efficient fuzzy candidate discovery.
+- Trie-based prefix lookup.
+- Configurable fuzzy search modes.
+- Lazy deletion support in the BK-Tree.
+
+### 5. Binary Persistence
+
+Indexes can be saved to disk and restored without rebuilding the entire search index.
+
+- Versioned binary `.idx` format.
+- Delta and Varint posting-list compression.
+- Field schema metadata.
+- CRC32 IEEE checksum verification.
+- Atomic file replacement.
+- Temporary-file writes, `fsync`, and `rename` for safer persistence.
+
+### 6. HTTP JSON API
+
+Run matn as a standalone search service using the built-in HTTP server.
+
+- Standard-library `net/http` implementation.
+- JSON request and response handling.
+- Search and autocomplete endpoints.
+- Document insertion, batch updates, and deletion.
+- Optional API-key protection for write operations.
+- CORS support.
+- Dirty-tracked automatic saving.
+
+### 7. Standalone CLI
+
+The `matn` command provides tools for managing indexes without writing additional Go code.
+
+- Import from SQLite databases (read-only).
+- Import from CSV files.
+- Import from JSONL files.
+- Search and autocomplete.
+- Inspect index metadata.
+- Start the HTTP server.
+- Build a standalone executable with `CGO_ENABLED=0`.
 
 ## Installation
 
+### Requirements
+
+- Go 1.22 or newer.
+- No third-party Go dependencies.
+
+### Install the Go Library
+
 ```bash
-go get [github.com/rexagamer/matn](https://github.com/rexagamer/matn)
+go get github.com/rexagamer/matn@v1.0.0
 ```
 
----
+### Install the CLI
+
+```bash
+go install github.com/rexagamer/matn/cmd/matn@v1.0.0
+```
+
+### Download Prebuilt Binaries
+
+Prebuilt binaries for supported operating systems and architectures are available on the [GitHub Releases](https://github.com/rexagamer/matn/releases) page.
 
 ## Quick Start
+
+The following example demonstrates how to create an index, add documents, save it, and perform a search.
 
 ```go
 package main
@@ -39,141 +178,244 @@ import (
 	"fmt"
 	"log"
 
-	"[github.com/rexagamer/matn](https://github.com/rexagamer/matn)"
+	"github.com/rexagamer/matn"
 )
 
 func main() {
-	idx := matn.New()
-
-	products := map[string]string{
-		"101": "گوشی موبایل سامسونگ گلکسی S24 اولترا 256 گیگابایت",
-		"102": "گوشی موبایل اپل آیفون ۱۵ پرومکس حافظه ۵۱۲ گیگ",
-		"103": "قاب سیلیکونی گوشی‌های سامسونگ",
-		"104": "لپ‌تاپ اپل مک‌بوک ایر M3 مناسب برنامه‌نویسی",
+	// Open or create an index.
+	idx, err := matn.Open("shop.idx", matn.WithFieldWeights(map[string]float64{
+		"title":       3.0,
+		"category":    2.5,
+		"description": 1.0,
+	}))
+	if err != nil {
+		log.Fatal(err)
 	}
 
-	for id, title := range products {
-		if err := idx.Add(id, title); err != nil {
-			log.Fatal(err)
-		}
-	}
-
-	// Handles Arabic letters ("ي"), typos ("سامسنگ"), and ranks by BM25.
-	hits := idx.Search("گوشي سامسنگ", nil)
-	for _, h := range hits {
-		fmt.Printf("[%s] score=%.3f -> %s\n", h.ID, h.Score, products[h.ID])
-	}
-
-	// Search-as-you-type prefix matching with strict AND semantics.
-	prefixHits := idx.Search("گوشی سامس", &matn.SearchOptions{
-		Limit:    5,
-		MatchAll: true,
+	// Add documents with multiple fields.
+	_ = idx.AddFields("101", map[string]string{
+		"title":       "گوشی موبایل سامسونگ گلکسی S24 اولترا",
+		"category":    "گوشی موبایل",
+		"description": "پرچمدار سامسونگ با نمایشگر امولد",
 	})
-	fmt.Println("Prefix AND hits:", prefixHits)
 
-	// Frequency-ordered autocomplete suggestions.
-	fmt.Println("Suggestions:", idx.Suggest("سا", 5)) // ["سامسونگ"]
+	_ = idx.AddFields("102", map[string]string{
+		"title":       "قاب سیلیکونی سامسونگ گلکسی S24",
+		"category":    "لوازم جانبی موبایل",
+		"description": "محافظ ضد ضربه مناسب گوشی سامسونگ",
+	})
+
+	// Persist the index.
+	if err := idx.Save(); err != nil {
+		log.Fatal(err)
+	}
+
+	// Search with typo tolerance.
+	hits := idx.Search("گوشي سامسنگ", &matn.SearchOptions{
+		Limit: 5,
+	})
+
+	for _, hit := range hits {
+		fmt.Printf("ID: %s | Score: %.4f\n", hit.ID, hit.Score)
+	}
+
+	// Get autocomplete suggestions.
+	fmt.Println("Suggestions:", idx.Suggest("سا", 5))
 }
 ```
 
-Run the included e-commerce catalog demo directly:
+For a complete working example, see [`examples/shop`](examples/shop).
+
+## CLI
+
+The CLI provides commands for importing data, searching indexes, inspecting metadata, and running the HTTP server.
+
+### Import Data
+
+#### SQLite
+
+SQLite import is read-only and does not modify the source database.
 
 ```bash
-go run ./examples/shop
+matn import \
+  --index shop.idx \
+  --sqlite shop.db \
+  --table products \
+  --id id \
+  --fields title:3,category:2.5,description:1
 ```
 
----
+#### CSV
 
-## How Persian Normalization Works
-
-Both indexed documents and search queries pass through the exact same bilingual pipeline:
-
-| Challenge | Raw Input | Analyzed Tokens |
-|---|---|---|
-| Arabic letter variants | `گوشي سامسونگ كره‌اي` | `["گوشی", "سامسونگ", "کره"]` |
-| Alef / Hamza / Teh Marbuta | `آیفون مدرسه مؤمن` | `["ایفون", "مدرسه", "مومن"]` |
-| Persian & Arabic digits | `مدل ۱۵ و ١٦` | `["مدل", "15", "16"]` |
-| Diacritics & Kashida | `ســــلامِ عَلَیکُم` | `["سلام", "علیکم"]` |
-| ZWNJ vs Space | `گوشی‌های موبایل` / `گوشی های موبایل` | `["گوشی", "موبایل"]` |
-| Attached Persian + Digits | `ایفون15` | `["ایفون", "15"]` |
-
----
-
-## Configuration & API Overview
-
-### Index Options (`matn.New`)
-
-```go
-idx := matn.New(
-	matn.WithBM25(1.5, 0.75), // Override k1 (default 1.2) and b (default 0.75)
-	matn.WithoutStopwords(),  // Disable built-in Persian/English stop-word filtering
-)
+```bash
+matn import \
+  --index shop.idx \
+  --csv products.csv
 ```
 
-### Core Methods
+#### JSONL
 
-- `idx.Add(id, text string) error` — Indexes or atomically updates a document (upsert).
-- `idx.AddBatch(docs []matn.Document) error` — Indexes a batch of documents sequentially.
-- `idx.Delete(id string) bool` — Removes a document and prunes orphaned dictionary entries.
-- `idx.Count() int` — Returns the current number of indexed documents.
-- `idx.Search(query string, opts *matn.SearchOptions) []matn.Hit` — Executes a query and returns ranked hits.
-- `idx.Suggest(prefix string, limit int) []string` — Returns top frequency-ranked autocomplete terms.
+```bash
+matn import \
+  --index shop.idx \
+  --jsonl products.jsonl
+```
 
-### `SearchOptions` & `FuzzyMode`
+### Search
 
-| Field | Default | Description |
-|---|---|---|
-| `Limit` | `10` | Maximum number of returned hits |
-| `MatchAll` | `false` | `false` = OR semantics, `true` = strict AND semantics |
-| `Fuzzy` | `FuzzyAuto` | `FuzzyAuto` (0 edits for 1–3 runes, 1 for 4–6, 2 for 7+), `FuzzyOff`, `FuzzyMax1`, `FuzzyMax2` |
-| `DisablePrefix` | `false` | Disables automatic prefix expansion on the final query term |
+```bash
+matn search --index shop.idx "گوشی سامسونگ"
+```
 
----
+Output as JSON:
+
+```bash
+matn search --index shop.idx --json "گوشی سامسونگ"
+```
+
+### Autocomplete
+
+```bash
+matn search --index shop.idx --suggest "سا"
+```
+
+### Inspect an Index
+
+```bash
+matn info shop.idx
+```
+
+### Build a Standalone Binary
+
+```bash
+CGO_ENABLED=0 go build -o matn ./cmd/matn
+```
+
+## HTTP API
+
+Start the HTTP server:
+
+```bash
+matn serve \
+  --index shop.idx \
+  --addr :8080 \
+  --save-interval 30s \
+  --api-key secret-token
+```
+
+### Endpoints
+
+| Method | Endpoint | Description |
+|:---:|---|---|
+| `GET` | `/healthz` | Health check |
+| `GET` | `/v1/search` | Search documents |
+| `POST` | `/v1/search` | Search documents |
+| `GET` | `/v1/suggest` | Get autocomplete suggestions |
+| `PUT` | `/v1/docs/{id}` | Add or update a document |
+| `POST` | `/v1/docs/batch` | Batch document updates |
+| `DELETE` | `/v1/docs/{id}` | Delete a document |
+| `POST` | `/v1/save` | Persist the index |
+
+Write operations can be protected using the configured API key.
+
+## Benchmarks
+
+The following results were measured using 10,000 indexed documents.
+
+**Test environment**
+
+- CPU: Intel Core i5-9400F @ 2.90 GHz
+- OS: Linux
+- Architecture: amd64
+- Dataset: 10,000 documents
+
+| Benchmark | Latency | Memory | Allocations |
+|---|---:|---:|---:|
+| `BenchmarkSearch10kExact` | 265.5 µs/op | 819 B/op | 11 allocs/op |
+| `BenchmarkSearch10kFuzzyTypo` | 271.6 µs/op | 3,694 B/op | 74 allocs/op |
+| `BenchmarkSearch10kMultiField` | 318.4 µs/op | 3,677 B/op | 73 allocs/op |
+| `BenchmarkSuggest10k` | 734.7 ns/op | 112 B/op | 7 allocs/op |
+| `BenchmarkSave10k` | 33.78 ms/op | 605.1 KB/file | — |
+| `BenchmarkOpen10k` | 30.40 ms/op | 24.85 MB/op | — |
+
+*Benchmark results may vary depending on hardware, operating system, Go version, and dataset characteristics.*
 
 ## Architecture
 
-Public API lives in the root `matn` package while internal structures remain encapsulated under `internal/`:
+matn is organized into independent internal packages, each responsible for a specific part of the search pipeline.
 
-```text
-matn/
-├── matn.go, options.go, types.go   # Minimal public API
-├── internal/
-│   ├── analysis/                   # Bilingual normalizer, script-aware tokenizer, stop words
-│   ├── dict/                       # Rune-based Levenshtein, metric BK-Tree, pruned Rune Trie
-│   ├── rank/                       # Stateless Okapi BM25 scorer (IDF + TFNorm)
-│   └── index/                      # Concurrency-safe InvertedIndex with Disjunction Max scoring
-└── examples/shop/                  # Runnable e-commerce demo
-```
+| Package | Responsibility |
+|---|---|
+| `internal/analysis` | Text normalization, tokenization, and stop words |
+| `internal/dict` | BK-Tree, Levenshtein distance, and Trie |
+| `internal/index` | Inverted index and posting lists |
+| `internal/rank` | BM25 and BM25F relevance scoring |
+| `internal/storage` | Binary encoding, decoding, and persistence |
+| `internal/server` | HTTP handlers and server implementation |
+| `cmd/matn` | CLI commands and data import |
+| `examples/shop` | Example application |
 
----
+The public Go API is exposed through the root `matn` package, while implementation details remain encapsulated in internal packages.
 
-## Testing & Benchmarks
+## Testing
 
-Run the full test suite with the race detector enabled:
+Run the library tests:
 
 ```bash
-go vet ./...
-go test -count=1 -v -race ./...
+go test ./...
 ```
 
-Run the included 10,000-document and Levenshtein benchmarks on your machine:
+Run the CLI module tests:
+
+```bash
+cd cmd/matn
+go test ./...
+```
+
+Run tests with the race detector:
+
+```bash
+go test -race ./...
+```
+
+Run benchmarks:
 
 ```bash
 go test -bench=. -benchmem ./...
 ```
 
----
+## Versioning
 
-## Roadmap
+matn follows semantic versioning.
 
-- [x] **Phase 1:** In-memory inverted index, bilingual Persian/English analyzer, BM25 ranking, upsert/delete, concurrency safety
-- [x] **Phase 2:** Rune-aware fuzzy search (`BK-Tree`), search-as-you-type prefix matching, and `Suggest` autocomplete (`Trie`)
-- [ ] **Performance Pass:** Top-K min-heap selection and allocation reduction (`allocs/op`)
-- [ ] **Phase 3:** Zero-CGO binary `.idx` persistence with Delta + Varint posting compression (`matn.Open` / `Save`)
-- [ ] **Phase 4:** Multi-field weighted search, phrase queries & snippet highlighting, single-binary HTTP server (`matn serve`), and SQLite importer (`matn import`)
+- `v1.0.0` is the current stable release.
+- Breaking API changes are reserved for major version updates.
+- Bug fixes and backward-compatible improvements may be released as minor or patch updates.
 
----
+See [GitHub Releases](https://github.com/rexagamer/matn/releases) for release history.
+
+## Contributing
+
+Contributions, bug reports, and feature requests are welcome.
+
+If you find a bug or have an idea for improvement:
+
+1. Open an issue describing the problem or proposal.
+2. Fork the repository.
+3. Create a feature branch.
+4. Add tests for your changes.
+5. Submit a pull request.
+
+Please keep changes focused and maintain compatibility with the project's design goals.
 
 ## License
 
-MIT License — see [LICENSE](LICENSE) for details.
+matn is open-source software licensed under the [MIT License](LICENSE).
+
+---
+
+<p align="center">
+  <strong>Built with Go.</strong>
+  <br>
+  <sub>Persian & English search, without the overhead.</sub>
+</p>
