@@ -1,10 +1,13 @@
 // Command shop demonstrates indexing, typo-tolerant search, search-as-you-type,
-// and autocomplete suggestions on a Persian/English product catalog with matn.
+// autocomplete suggestions, and binary .idx persistence on a Persian/English
+// product catalog with matn.
 package main
 
 import (
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 
 	"github.com/rexagamer/matn"
 )
@@ -58,4 +61,28 @@ func main() {
 	for _, h := range andHits {
 		fmt.Printf("  [%s] (score: %.3f) -> %s\n", h.ID, h.Score, products[h.ID])
 	}
+	fmt.Println()
+
+	// Demonstrate crash-safe binary persistence (.idx) in a temporary directory.
+	tmpDir, err := os.MkdirTemp("", "matn-shop-*")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	idxPath := filepath.Join(tmpDir, "shop.idx")
+	if err := idx.SaveTo(idxPath); err != nil {
+		log.Fatal(err)
+	}
+
+	info, err := os.Stat(idxPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	reloaded, err := matn.Open(idxPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("Saved & reloaded %d products from shop.idx (%d bytes)\n", reloaded.Count(), info.Size())
 }

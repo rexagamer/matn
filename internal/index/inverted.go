@@ -1,9 +1,11 @@
 // Package index implements a concurrency-safe in-memory inverted index
-// with integrated fuzzy matching and prefix/autocomplete dictionaries.
+// with integrated fuzzy matching, prefix/autocomplete dictionaries,
+// and snapshot export/import for binary persistence.
 package index
 
 import (
 	"errors"
+	"fmt"
 	"sort"
 	"sync"
 	"unicode/utf8"
@@ -11,6 +13,7 @@ import (
 	"github.com/rexagamer/matn/internal/analysis"
 	"github.com/rexagamer/matn/internal/dict"
 	"github.com/rexagamer/matn/internal/rank"
+	"github.com/rexagamer/matn/internal/storage"
 )
 
 // ErrEmptyID is returned when attempting to index a document with an empty ID.
@@ -103,6 +106,146 @@ func NewInvertedIndex(analyzer analysis.Analyzer, scorer rank.BM25) *InvertedInd
 		docTerms:   make(map[uint32][]string),
 		docLengths: make(map[uint32]int),
 	}
+}
+
+// ExportSnapshot captures a consistent, compacted snapshot of the index under
+// a read lock so concurrent searches are never blocked during serialization.
+// Live document IDs are renumbered contiguously (0..N-1) and terms are sorted
+// lexicographically to maximize Delta + Varint compression efficiency.
+func (idx *InvertedIndex) ExportSnapshot(disableStopwords bool) *storage.Snapshot {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	docCount := len(idx.intToExt)
+	liveIDs := make([]uint32, 0, docCount)
+	for id := range idx.intToExt {
+		liveIDs = append(liveIDs, id)
+	}
+	sort.Slice(liveIDs, func(i, j int) bool {
+		return liveIDs[i] < liveIDs[j]
+	})
+
+	oldToNew := make(map[uint32]uint32, docCount)
+	var docs []storage.DocRecord
+	if docCount > 0 {
+		docs = make([]storage.DocRecord, docCount)
+	}
+	for newIdx, oldID := range liveIDs {
+		oldToNew[oldID] = uint32(newIdx)
+		docs[newIdx] = storage.DocRecord{
+			ExternalID: idx.intToExt[oldID],
+			Length:     uint32(idx.docLengths[oldID]),
+		}
+	}
+
+	termKeys := make([]string, 0, len(idx.postings))
+	for term := range idx.postings {
+		termKeys = append(termKeys, term)
+	}
+	sort.Strings(termKeys)
+
+	var terms []storage.TermRecord
+	if len(termKeys) > 0 {
+		terms = make([]storage.TermRecord, 0, len(termKeys))
+	}
+	for _, term := range termKeys {
+		postingMap := idx.postings[term]
+		if len(postingMap) == 0 {
+			continue
+		}
+
+		postings := make([]storage.Posting, 0, len(postingMap))
+		for oldID, tf := range postingMap {
+			postings = append(postings, storage.Posting{
+				DocID: oldToNew[oldID],
+				TF:    uint32(tf),
+			})
+		}
+		sort.Slice(postings, func(i, j int) bool {
+			return postings[i].DocID < postings[j].DocID
+		})
+
+		terms = append(terms, storage.TermRecord{
+			Term:     term,
+			Postings: postings,
+		})
+	}
+
+	return &storage.Snapshot{
+		BM25K1:           idx.scorer.K1,
+		BM25B:            idx.scorer.B,
+		DisableStopwords: disableStopwords,
+		TotalTokens:      uint64(idx.totalTokens),
+		Docs:             docs,
+		Terms:            terms,
+	}
+}
+
+// LoadSnapshot reconstructs an InvertedIndex—including postings, reverse
+// docTerms, BK-Tree, and Trie—in a single pass from a verified Snapshot.
+func LoadSnapshot(snap *storage.Snapshot, analyzer analysis.Analyzer) (*InvertedIndex, error) {
+	if snap == nil {
+		return nil, fmt.Errorf("%w: nil snapshot", storage.ErrCorruptData)
+	}
+
+	docCount := len(snap.Docs)
+	termCount := len(snap.Terms)
+	scorer := rank.NewBM25(snap.BM25K1, snap.BM25B)
+
+	idx := &InvertedIndex{
+		analyzer:    analyzer,
+		scorer:      scorer,
+		nextID:      uint32(docCount),
+		extToInt:    make(map[string]uint32, docCount),
+		intToExt:    make(map[uint32]string, docCount),
+		postings:    make(map[string]map[uint32]int, termCount),
+		bkTree:      dict.NewBKTree(),
+		trie:        dict.NewTrie(),
+		docTerms:    make(map[uint32][]string, docCount),
+		docLengths:  make(map[uint32]int, docCount),
+		totalTokens: int(snap.TotalTokens),
+	}
+
+	for i, doc := range snap.Docs {
+		if doc.ExternalID == "" {
+			return nil, fmt.Errorf("%w: empty document ID in snapshot", storage.ErrCorruptData)
+		}
+		if _, dup := idx.extToInt[doc.ExternalID]; dup {
+			return nil, fmt.Errorf("%w: duplicate document ID %q", storage.ErrCorruptData, doc.ExternalID)
+		}
+
+		id := uint32(i)
+		idx.extToInt[doc.ExternalID] = id
+		idx.intToExt[id] = doc.ExternalID
+		idx.docLengths[id] = int(doc.Length)
+	}
+
+	for _, tr := range snap.Terms {
+		if tr.Term == "" {
+			return nil, fmt.Errorf("%w: empty term in snapshot", storage.ErrCorruptData)
+		}
+		if _, dup := idx.postings[tr.Term]; dup {
+			return nil, fmt.Errorf("%w: duplicate term %q", storage.ErrCorruptData, tr.Term)
+		}
+		if len(tr.Postings) == 0 {
+			continue
+		}
+
+		postingMap := make(map[uint32]int, len(tr.Postings))
+		for _, p := range tr.Postings {
+			if int(p.DocID) >= docCount || p.TF == 0 {
+				return nil, fmt.Errorf("%w: invalid posting for term %q", storage.ErrCorruptData, tr.Term)
+			}
+			postingMap[p.DocID] = int(p.TF)
+			idx.docTerms[p.DocID] = append(idx.docTerms[p.DocID], tr.Term)
+		}
+
+		idx.postings[tr.Term] = postingMap
+		idx.bkTree.Add(tr.Term)
+		idx.trie.SetDocFreq(tr.Term, len(postingMap))
+	}
+
+	return idx, nil
 }
 
 // Upsert inserts a document into the index or replaces the existing document
