@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 jobs:
-  verify:
-    name: Build, Vet & Test (Race)
+  core:
+    name: Core Library (Zero-Dependency)
     runs-on: ubuntu-latest
 
     steps:
@@ -24,11 +24,20 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Verify root module has zero external dependencies
+        run: |
+          deps=$(go list -m -f '{{if not .Main}}{{.Path}}{{end}}' all)
+          if [ -n "$deps" ]; then
+            echo "Root module must remain zero-dependency, found:"
+            echo "$deps"
+            exit 1
+          fi
+
       - name: Check formatting (gofmt)
         run: |
-          unformatted=$(gofmt -l .)
+          unformatted=$(gofmt -l $(find . -name '*.go' -not -path './cmd/matn/*'))
           if [ -n "$unformatted" ]; then
-            echo "The following files are not formatted with gofmt:"
+            echo "The following core files are not formatted with gofmt:"
             echo "$unformatted"
             exit 1
           fi
@@ -36,8 +45,46 @@ jobs:
       - name: Run go vet
         run: go vet ./...
 
-      - name: Build all packages
+      - name: Build core packages and examples
         run: go build ./...
 
-      - name: Run unit tests with race detector
+      - name: Run core tests with race detector
         run: go test -count=1 -v -race -coverprofile=coverage.out ./...
+
+  cli:
+    name: Single-Binary CLI (cmd/matn)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cmd/matn
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: cmd/matn/go.mod
+          cache: true
+          cache-dependency-path: cmd/matn/go.sum
+
+      - name: Check formatting (gofmt)
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "The following CLI files are not formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Build zero-CGO CLI binary
+        env:
+          CGO_ENABLED: "0"
+        run: go build ./...
+
+      - name: Run CLI integration tests with race detector
+        run: go test -count=1 -v -race ./...
