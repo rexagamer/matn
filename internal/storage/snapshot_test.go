@@ -13,30 +13,48 @@ func sampleSnapshot() *Snapshot {
 		BM25K1:           1.2,
 		BM25B:            0.75,
 		DisableStopwords: true,
-		TotalTokens:      9,
+		TotalTokens:      13,
+		Fields: []FieldSchema{
+			{Name: "title", Weight: 3.0, TotalTokens: 7},
+			{Name: "category", Weight: 2.5, TotalTokens: 4},
+			{Name: "description", Weight: 1.0, TotalTokens: 2},
+		},
 		Docs: []DocRecord{
-			{ExternalID: "prod-101", Length: 5},
-			{ExternalID: "prod-102", Length: 4},
+			{
+				ExternalID: "prod-101",
+				FieldLengths: []FieldLen{
+					{FieldID: 0, Length: 4},
+					{FieldID: 1, Length: 2},
+					{FieldID: 2, Length: 2},
+				},
+			},
+			{
+				ExternalID: "prod-102",
+				FieldLengths: []FieldLen{
+					{FieldID: 0, Length: 3},
+					{FieldID: 1, Length: 2},
+				},
+			},
 		},
 		Terms: []TermRecord{
 			{
 				Term: "s24",
-				Postings: []Posting{
-					{DocID: 0, TF: 1},
+				Postings: []FieldPosting{
+					{DocID: 0, Fields: []FieldTF{{FieldID: 0, TF: 1}, {FieldID: 2, TF: 1}}},
 				},
 			},
 			{
 				Term: "سامسونگ",
-				Postings: []Posting{
-					{DocID: 0, TF: 2},
-					{DocID: 1, TF: 1},
+				Postings: []FieldPosting{
+					{DocID: 0, Fields: []FieldTF{{FieldID: 0, TF: 1}, {FieldID: 2, TF: 1}}},
+					{DocID: 1, Fields: []FieldTF{{FieldID: 0, TF: 1}}},
 				},
 			},
 			{
 				Term: "گوشی",
-				Postings: []Posting{
-					{DocID: 0, TF: 1},
-					{DocID: 1, TF: 1},
+				Postings: []FieldPosting{
+					{DocID: 0, Fields: []FieldTF{{FieldID: 0, TF: 1}, {FieldID: 1, TF: 1}}},
+					{DocID: 1, Fields: []FieldTF{{FieldID: 0, TF: 1}, {FieldID: 1, TF: 1}}},
 				},
 			},
 		},
@@ -49,7 +67,7 @@ func TestSnapshotRoundTrip(t *testing.T) {
 		snap *Snapshot
 	}{
 		{
-			name: "bilingual_populated_snapshot",
+			name: "multi_field_bilingual_snapshot",
 			snap: sampleSnapshot(),
 		},
 		{
@@ -59,6 +77,18 @@ func TestSnapshotRoundTrip(t *testing.T) {
 				BM25B:            0.5,
 				DisableStopwords: false,
 				TotalTokens:      0,
+			},
+		},
+		{
+			name: "empty_docs_with_configured_field_schema",
+			snap: &Snapshot{
+				BM25K1:      1.2,
+				BM25B:       0.75,
+				TotalTokens: 0,
+				Fields: []FieldSchema{
+					{Name: "title", Weight: 3.0, TotalTokens: 0},
+					{Name: "category", Weight: 2.0, TotalTokens: 0},
+				},
 			},
 		},
 	}
@@ -106,7 +136,15 @@ func TestSnapshotHeaderErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("unsupported_version", func(t *testing.T) {
+	t.Run("v1_rejected_as_unsupported_version", func(t *testing.T) {
+		bad := append([]byte(nil), base...)
+		binary.LittleEndian.PutUint16(bad[4:6], 1)
+		if _, err := Read(bytes.NewReader(bad)); !errors.Is(err, ErrUnsupportedVersion) {
+			t.Errorf("got %v, want ErrUnsupportedVersion", err)
+		}
+	})
+
+	t.Run("future_version_rejected", func(t *testing.T) {
 		bad := append([]byte(nil), base...)
 		binary.LittleEndian.PutUint16(bad[4:6], FormatVersion+1)
 		if _, err := Read(bytes.NewReader(bad)); !errors.Is(err, ErrUnsupportedVersion) {
@@ -130,8 +168,8 @@ func TestSnapshotIntegrityCorruptionAndTruncation(t *testing.T) {
 	}
 	base := valid.Bytes()
 
-	// Single bit flips in header (BM25K1), payload, and trailing checksum.
-	flipOffsets := []int{8, HeaderSize + 3, len(base) - 1}
+	// Single bit flips in header (BM25K1), field/doc payload, and trailing checksum.
+	flipOffsets := []int{8, HeaderSize + 3, len(base) / 2, len(base) - 1}
 	for _, off := range flipOffsets {
 		corrupt := append([]byte(nil), base...)
 		corrupt[off] ^= 0x01
@@ -155,15 +193,51 @@ func TestSnapshotIntegrityCorruptionAndTruncation(t *testing.T) {
 	}
 }
 
-func TestSnapshotTotalTokensMismatch(t *testing.T) {
-	snap := sampleSnapshot()
-	snap.TotalTokens = 999 // Does not equal sum of doc lengths (9).
+func TestSnapshotTokenAccountingMismatches(t *testing.T) {
+	t.Run("header_total_tokens_mismatch", func(t *testing.T) {
+		snap := sampleSnapshot()
+		snap.TotalTokens = 999 // Does not match sum of field totals (13).
 
+		var buf bytes.Buffer
+		if _, err := Write(&buf, snap); err != nil {
+			t.Fatalf("Write failed: %v", err)
+		}
+		if _, err := Read(bytes.NewReader(buf.Bytes())); !errors.Is(err, ErrCorruptData) {
+			t.Errorf("got %v, want ErrCorruptData", err)
+		}
+	})
+
+	t.Run("field_total_tokens_mismatch_against_docs", func(t *testing.T) {
+		snap := sampleSnapshot()
+		snap.Fields[0].TotalTokens++ // Sum of field totals matches header, but disagrees with docs.
+		snap.TotalTokens++
+
+		var buf bytes.Buffer
+		if _, err := Write(&buf, snap); err != nil {
+			t.Fatalf("Write failed: %v", err)
+		}
+		if _, err := Read(bytes.NewReader(buf.Bytes())); !errors.Is(err, ErrCorruptData) {
+			t.Errorf("got %v, want ErrCorruptData", err)
+		}
+	})
+}
+
+func TestSnapshotWriteValidation(t *testing.T) {
 	var buf bytes.Buffer
-	if _, err := Write(&buf, snap); err != nil {
-		t.Fatalf("Write failed: %v", err)
-	}
-	if _, err := Read(bytes.NewReader(buf.Bytes())); !errors.Is(err, ErrCorruptData) {
-		t.Errorf("expected ErrCorruptData for TotalTokens mismatch, got %v", err)
-	}
+
+	t.Run("duplicate_field_names", func(t *testing.T) {
+		snap := sampleSnapshot()
+		snap.Fields[1].Name = snap.Fields[0].Name
+		if _, err := Write(&buf, snap); !errors.Is(err, ErrCorruptData) {
+			t.Errorf("got %v, want ErrCorruptData", err)
+		}
+	})
+
+	t.Run("non_positive_field_weight", func(t *testing.T) {
+		snap := sampleSnapshot()
+		snap.Fields[0].Weight = 0
+		if _, err := Write(&buf, snap); !errors.Is(err, ErrCorruptData) {
+			t.Errorf("got %v, want ErrCorruptData", err)
+		}
+	})
 }

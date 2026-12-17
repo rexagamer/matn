@@ -12,26 +12,42 @@ import (
 
 const ioBufferSize = 32 * 1024
 
+// FieldSchema describes a registered indexed field stored in the v2 field table.
+// Its compact uint8 FieldID is implicitly its zero-based index in Snapshot.Fields.
+type FieldSchema struct {
+	Name        string
+	Weight      float64
+	TotalTokens uint64
+}
+
+// FieldLen stores the token count of a single populated field within a document.
+type FieldLen struct {
+	FieldID uint8
+	Length  uint32
+}
+
 // DocRecord represents a single compacted document stored in a Snapshot.
 // Its compacted internal DocID is implicitly its zero-based index in Docs.
+// FieldLengths must be sorted by strictly ascending FieldID with positive lengths.
 type DocRecord struct {
-	ExternalID string
-	Length     uint32
+	ExternalID   string
+	FieldLengths []FieldLen
 }
 
-// TermRecord represents a dictionary term and its DocID-sorted postings.
+// TermRecord represents a dictionary term and its DocID-sorted multi-field postings.
 type TermRecord struct {
 	Term     string
-	Postings []Posting
+	Postings []FieldPosting
 }
 
-// Snapshot is a portable, versioned representation of an inverted index
-// ready for binary serialization or in-memory reconstruction.
+// Snapshot is a portable, versioned v2 representation of a multi-field inverted
+// index ready for binary serialization or in-memory reconstruction.
 type Snapshot struct {
 	BM25K1           float64
 	BM25B            float64
 	DisableStopwords bool
 	TotalTokens      uint64
+	Fields           []FieldSchema
 	Docs             []DocRecord
 	Terms            []TermRecord
 }
@@ -71,7 +87,7 @@ func (hr *hashReader) ReadByte() (byte, error) {
 	return b, nil
 }
 
-// Write serializes snap into w in the binary .idx format with a trailing
+// Write serializes snap into w in the binary v2 .idx format with a trailing
 // CRC32 IEEE checksum, returning the exact number of bytes written.
 func Write(w io.Writer, snap *Snapshot) (int64, error) {
 	if snap == nil {
@@ -79,6 +95,12 @@ func Write(w io.Writer, snap *Snapshot) (int64, error) {
 	}
 	if len(snap.Docs) > math.MaxUint32 || len(snap.Terms) > math.MaxUint32 {
 		return 0, fmt.Errorf("%w: snapshot exceeds uint32 count limits", ErrCorruptData)
+	}
+	if len(snap.Fields) > MaxFields {
+		return 0, fmt.Errorf("%w: field count %d exceeds limit %d", ErrCorruptData, len(snap.Fields), MaxFields)
+	}
+	if err := validateFieldSchemas(snap.Fields); err != nil {
+		return 0, err
 	}
 
 	cw := &countingWriter{w: w}
@@ -107,21 +129,65 @@ func Write(w io.Writer, snap *Snapshot) (int64, error) {
 	}
 
 	var varBuf [binary.MaxVarintLen64]byte
+	var floatBuf [8]byte
+	var byteBuf [1]byte
+	fieldCount := len(snap.Fields)
 
-	// Section 2: Compacted document table.
-	for _, doc := range snap.Docs {
-		if doc.ExternalID == "" {
-			return cw.n, fmt.Errorf("%w: empty external document ID", ErrCorruptData)
-		}
-		if err := writeString(mw, doc.ExternalID, &varBuf); err != nil {
+	// Section 2: Field schema table.
+	if err := writeUvarint(mw, uint64(fieldCount), &varBuf); err != nil {
+		return cw.n, err
+	}
+	for _, f := range snap.Fields {
+		if err := writeString(mw, f.Name, &varBuf); err != nil {
 			return cw.n, err
 		}
-		if err := writeUvarint(mw, uint64(doc.Length), &varBuf); err != nil {
+		binary.LittleEndian.PutUint64(floatBuf[:], math.Float64bits(f.Weight))
+		if _, err := mw.Write(floatBuf[:]); err != nil {
+			return cw.n, err
+		}
+		if err := writeUvarint(mw, f.TotalTokens, &varBuf); err != nil {
 			return cw.n, err
 		}
 	}
 
-	// Section 3: Delta + Varint compressed posting lists.
+	// Section 3: Compacted document table with sparse per-field token lengths.
+	for _, doc := range snap.Docs {
+		if doc.ExternalID == "" {
+			return cw.n, fmt.Errorf("%w: empty external document ID", ErrCorruptData)
+		}
+		if len(doc.FieldLengths) > fieldCount {
+			return cw.n, fmt.Errorf("%w: document %q has more field lengths than fields", ErrCorruptData, doc.ExternalID)
+		}
+		if err := writeString(mw, doc.ExternalID, &varBuf); err != nil {
+			return cw.n, err
+		}
+		if err := writeUvarint(mw, uint64(len(doc.FieldLengths)), &varBuf); err != nil {
+			return cw.n, err
+		}
+
+		var prevFieldID uint8
+		for j, fl := range doc.FieldLengths {
+			if int(fl.FieldID) >= fieldCount {
+				return cw.n, fmt.Errorf("%w: doc fieldID %d exceeds field count %d", ErrCorruptData, fl.FieldID, fieldCount)
+			}
+			if j > 0 && fl.FieldID <= prevFieldID {
+				return cw.n, fmt.Errorf("%w: doc field lengths must have strictly ascending FieldID", ErrCorruptData)
+			}
+			if fl.Length == 0 {
+				return cw.n, fmt.Errorf("%w: doc field length must be positive", ErrCorruptData)
+			}
+			prevFieldID = fl.FieldID
+
+			if err := writeByte(mw, fl.FieldID, &byteBuf); err != nil {
+				return cw.n, err
+			}
+			if err := writeUvarint(mw, uint64(fl.Length), &varBuf); err != nil {
+				return cw.n, err
+			}
+		}
+	}
+
+	// Section 4: Delta + Varint compressed multi-field posting lists.
 	for _, tr := range snap.Terms {
 		if tr.Term == "" {
 			return cw.n, fmt.Errorf("%w: empty dictionary term", ErrCorruptData)
@@ -129,12 +195,12 @@ func Write(w io.Writer, snap *Snapshot) (int64, error) {
 		if err := writeString(mw, tr.Term, &varBuf); err != nil {
 			return cw.n, err
 		}
-		if err := WritePostings(mw, tr.Postings); err != nil {
+		if err := WriteFieldPostings(mw, tr.Postings, fieldCount); err != nil {
 			return cw.n, err
 		}
 	}
 
-	// Section 4: Trailing 4-byte CRC32 IEEE integrity checksum.
+	// Section 5: Trailing 4-byte CRC32 IEEE integrity checksum.
 	var footer [ChecksumSize]byte
 	binary.LittleEndian.PutUint32(footer[:], hasher.Sum32())
 	if _, err := bw.Write(footer[:]); err != nil {
@@ -147,8 +213,8 @@ func Write(w io.Writer, snap *Snapshot) (int64, error) {
 	return cw.n, nil
 }
 
-// Read decodes and verifies a binary .idx stream from r, validating the magic
-// header, version, payload bounds, and trailing CRC32 checksum.
+// Read decodes and verifies a binary v2 .idx stream from r, validating the
+// magic header, version, field/document/posting invariants, and trailing CRC32.
 func Read(r io.Reader) (*Snapshot, error) {
 	br := bufio.NewReaderSize(r, ioBufferSize)
 	hr := &hashReader{
@@ -156,7 +222,7 @@ func Read(r io.Reader) (*Snapshot, error) {
 		h:  crc32.NewIEEE(),
 	}
 
-	// Read and verify the 4-byte magic prefix first for accurate error classification.
+	// Section 1: Read and verify the 4-byte magic prefix first.
 	var magic [4]byte
 	if _, err := io.ReadFull(hr, magic[:]); err != nil {
 		return nil, fmt.Errorf("%w: failed to read magic header: %v", ErrInvalidFormat, err)
@@ -190,7 +256,63 @@ func Read(r io.Reader) (*Snapshot, error) {
 	termCount := binary.LittleEndian.Uint32(restHeader[24:28])
 	totalTokens := binary.LittleEndian.Uint64(restHeader[28:36])
 
-	// Section 2: Read document table.
+	// Section 2: Read field schema table.
+	fieldCountU64, err := binary.ReadUvarint(hr)
+	if err != nil {
+		return nil, fmt.Errorf("%w: failed to read field count: %v", ErrCorruptData, err)
+	}
+	if fieldCountU64 > MaxFields {
+		return nil, fmt.Errorf("%w: field count %d exceeds limit %d", ErrCorruptData, fieldCountU64, MaxFields)
+	}
+	fieldCount := int(fieldCountU64)
+
+	var fields []FieldSchema
+	if fieldCount > 0 {
+		fields = make([]FieldSchema, fieldCount)
+	}
+	seenFields := make(map[string]struct{}, fieldCount)
+	var floatBuf [8]byte
+	var sumFieldTokens uint64
+
+	for i := 0; i < fieldCount; i++ {
+		name, err := readString(hr)
+		if err != nil {
+			return nil, err
+		}
+		if name == "" {
+			return nil, fmt.Errorf("%w: empty field name in schema table", ErrCorruptData)
+		}
+		if _, dup := seenFields[name]; dup {
+			return nil, fmt.Errorf("%w: duplicate field name %q", ErrCorruptData, name)
+		}
+		seenFields[name] = struct{}{}
+
+		if _, err := io.ReadFull(hr, floatBuf[:]); err != nil {
+			return nil, fmt.Errorf("%w: truncated field weight: %v", ErrCorruptData, err)
+		}
+		weight := math.Float64frombits(binary.LittleEndian.Uint64(floatBuf[:]))
+		if math.IsNaN(weight) || math.IsInf(weight, 0) || weight <= 0 {
+			return nil, fmt.Errorf("%w: invalid weight %v for field %q", ErrCorruptData, weight, name)
+		}
+
+		fieldTokens, err := binary.ReadUvarint(hr)
+		if err != nil {
+			return nil, fmt.Errorf("%w: failed to read field token total: %v", ErrCorruptData, err)
+		}
+
+		sumFieldTokens += fieldTokens
+		fields[i] = FieldSchema{
+			Name:        name,
+			Weight:      weight,
+			TotalTokens: fieldTokens,
+		}
+	}
+
+	if sumFieldTokens != totalTokens {
+		return nil, fmt.Errorf("%w: total tokens mismatch (header=%d, fields=%d)", ErrCorruptData, totalTokens, sumFieldTokens)
+	}
+
+	// Section 3: Read compacted document table and verify per-field token sums.
 	docInitCap := int(docCount)
 	if docInitCap > maxPrealloc {
 		docInitCap = maxPrealloc
@@ -199,8 +321,8 @@ func Read(r io.Reader) (*Snapshot, error) {
 	if docCount > 0 {
 		docs = make([]DocRecord, 0, docInitCap)
 	}
+	docFieldSums := make([]uint64, fieldCount)
 
-	var sumDocLengths uint64
 	for i := uint32(0); i < docCount; i++ {
 		extID, err := readString(hr)
 		if err != nil {
@@ -210,26 +332,60 @@ func Read(r io.Reader) (*Snapshot, error) {
 			return nil, fmt.Errorf("%w: empty document ID in table", ErrCorruptData)
 		}
 
-		docLen, err := binary.ReadUvarint(hr)
+		entryCount, err := binary.ReadUvarint(hr)
 		if err != nil {
-			return nil, fmt.Errorf("%w: failed to read document length: %v", ErrCorruptData, err)
+			return nil, fmt.Errorf("%w: failed to read doc field entry count: %v", ErrCorruptData, err)
 		}
-		if docLen > math.MaxUint32 {
-			return nil, fmt.Errorf("%w: document length exceeds uint32", ErrCorruptData)
+		if entryCount > uint64(fieldCount) {
+			return nil, fmt.Errorf("%w: doc field entry count %d exceeds field count %d", ErrCorruptData, entryCount, fieldCount)
 		}
 
-		sumDocLengths += docLen
+		var fieldLens []FieldLen
+		if entryCount > 0 {
+			fieldLens = make([]FieldLen, entryCount)
+		}
+		var prevFieldID uint8
+		for j := uint64(0); j < entryCount; j++ {
+			fid, err := hr.ReadByte()
+			if err != nil {
+				return nil, fmt.Errorf("%w: failed to read doc fieldID: %v", ErrCorruptData, err)
+			}
+			if int(fid) >= fieldCount {
+				return nil, fmt.Errorf("%w: doc fieldID %d exceeds field count %d", ErrCorruptData, fid, fieldCount)
+			}
+			if j > 0 && fid <= prevFieldID {
+				return nil, fmt.Errorf("%w: non-ascending doc fieldID %d after %d", ErrCorruptData, fid, prevFieldID)
+			}
+			prevFieldID = fid
+
+			flen, err := binary.ReadUvarint(hr)
+			if err != nil {
+				return nil, fmt.Errorf("%w: failed to read doc field length: %v", ErrCorruptData, err)
+			}
+			if flen == 0 || flen > math.MaxUint32 {
+				return nil, fmt.Errorf("%w: invalid doc field length %d", ErrCorruptData, flen)
+			}
+
+			docFieldSums[fid] += flen
+			fieldLens[j] = FieldLen{
+				FieldID: fid,
+				Length:  uint32(flen),
+			}
+		}
+
 		docs = append(docs, DocRecord{
-			ExternalID: extID,
-			Length:     uint32(docLen),
+			ExternalID:   extID,
+			FieldLengths: fieldLens,
 		})
 	}
 
-	if sumDocLengths != totalTokens {
-		return nil, fmt.Errorf("%w: total tokens mismatch (header=%d, docs=%d)", ErrCorruptData, totalTokens, sumDocLengths)
+	for fid, f := range fields {
+		if docFieldSums[fid] != f.TotalTokens {
+			return nil, fmt.Errorf("%w: token mismatch for field %q (schema=%d, docs=%d)", ErrCorruptData, f.Name, f.TotalTokens, docFieldSums[fid])
+		}
 	}
 
-	// Section 3: Read compressed posting lists.
+	// Section 4: Read compressed multi-field posting lists.
 	termInitCap := int(termCount)
 	if termInitCap > maxPrealloc {
 		termInitCap = maxPrealloc
@@ -248,7 +404,7 @@ func Read(r io.Reader) (*Snapshot, error) {
 			return nil, fmt.Errorf("%w: empty term in posting section", ErrCorruptData)
 		}
 
-		postings, err := ReadPostings(hr, docCount)
+		postings, err := ReadFieldPostings(hr, docCount, fieldCount)
 		if err != nil {
 			return nil, err
 		}
@@ -258,7 +414,7 @@ func Read(r io.Reader) (*Snapshot, error) {
 		})
 	}
 
-	// Section 4: Read and verify trailing CRC32 checksum directly from br.
+	// Section 5: Read and verify trailing CRC32 checksum directly from br.
 	var footer [ChecksumSize]byte
 	if _, err := io.ReadFull(br, footer[:]); err != nil {
 		return nil, fmt.Errorf("%w: truncated checksum footer: %v", ErrCorruptData, err)
@@ -281,9 +437,27 @@ func Read(r io.Reader) (*Snapshot, error) {
 		BM25B:            b,
 		DisableStopwords: flags&FlagDisableStopwords != 0,
 		TotalTokens:      totalTokens,
+		Fields:           fields,
 		Docs:             docs,
 		Terms:            terms,
 	}, nil
+}
+
+func validateFieldSchemas(fields []FieldSchema) error {
+	seen := make(map[string]struct{}, len(fields))
+	for _, f := range fields {
+		if f.Name == "" {
+			return fmt.Errorf("%w: empty field name", ErrCorruptData)
+		}
+		if _, dup := seen[f.Name]; dup {
+			return fmt.Errorf("%w: duplicate field name %q", ErrCorruptData, f.Name)
+		}
+		seen[f.Name] = struct{}{}
+		if math.IsNaN(f.Weight) || math.IsInf(f.Weight, 0) || f.Weight <= 0 {
+			return fmt.Errorf("%w: invalid field weight %v", ErrCorruptData, f.Weight)
+		}
+	}
+	return nil
 }
 
 func writeString(w io.Writer, s string, varBuf *[binary.MaxVarintLen64]byte) error {

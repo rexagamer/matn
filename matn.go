@@ -1,6 +1,7 @@
 // Package matn provides a zero-dependency, concurrency-safe embedded full-text
-// search engine with native Persian and English normalization, BM25 ranking,
-// fuzzy typo tolerance, prefix autocomplete, and binary .idx persistence.
+// search engine with native Persian and English normalization, multi-field
+// BM25F ranking, fuzzy typo tolerance, prefix autocomplete, and binary .idx v2
+// persistence.
 package matn
 
 import (
@@ -22,6 +23,12 @@ const (
 var (
 	// ErrEmptyID is returned when attempting to index a document with an empty ID.
 	ErrEmptyID = index.ErrEmptyID
+
+	// ErrEmptyFieldName is returned when a multi-field document contains an empty field name.
+	ErrEmptyFieldName = index.ErrEmptyFieldName
+
+	// ErrTooManyFields is returned when registering a field exceeds the 256-field limit.
+	ErrTooManyFields = index.ErrTooManyFields
 
 	// ErrInvalidFormat indicates the input does not begin with the MATN magic header.
 	ErrInvalidFormat = storage.ErrInvalidFormat
@@ -60,17 +67,17 @@ func New(opts ...Option) *Index {
 	scorer := rank.NewBM25(cfg.k1, cfg.b)
 
 	return &Index{
-		core:             index.NewInvertedIndex(analyzer, scorer),
+		core:             index.NewInvertedIndex(analyzer, scorer, cfg.fieldWeights),
 		disableStopwords: cfg.disableStopwords,
 	}
 }
 
-// Open loads an existing binary .idx file from path. If the file does not exist,
-// Open returns a new empty Index bound to path (SQLite-style semantics) configured
-// with opts so callers can index documents and call Save immediately.
+// Open loads an existing binary v2 .idx file from path. If the file does not
+// exist, Open returns a new empty Index bound to path (SQLite-style semantics)
+// configured with opts so callers can index documents and call Save immediately.
 //
-// When opening an existing file, the BM25 parameters and stop-word flag stored
-// in the file header are restored automatically to guarantee analysis consistency.
+// When opening an existing file, the BM25 parameters, stop-word flag, and field
+// weights stored in the file are restored automatically for full consistency.
 func Open(path string, opts ...Option) (*Index, error) {
 	if path == "" {
 		return nil, ErrNoPath
@@ -94,8 +101,8 @@ func Open(path string, opts ...Option) (*Index, error) {
 	return idx, nil
 }
 
-// ReadFrom decodes and verifies a binary .idx stream produced by WriteTo or SaveTo,
-// restoring all settings, postings, and fuzzy/autocomplete dictionaries.
+// ReadFrom decodes and verifies a binary v2 .idx stream produced by WriteTo or
+// SaveTo, restoring all settings, field weights, postings, and dictionaries.
 func ReadFrom(r io.Reader) (*Index, error) {
 	snap, err := storage.Read(r)
 	if err != nil {
@@ -135,23 +142,41 @@ func (idx *Index) SaveTo(path string) error {
 	return storage.SaveFile(path, snap)
 }
 
-// WriteTo encodes the compressed binary .idx representation to w,
+// WriteTo encodes the compressed binary v2 .idx representation to w,
 // implementing io.WriterTo. Safe to call concurrently with Search and Suggest.
 func (idx *Index) WriteTo(w io.Writer) (int64, error) {
 	snap := idx.core.ExportSnapshot(idx.disableStopwords)
 	return storage.Write(w, snap)
 }
 
-// Add indexes a document by ID. If a document with the same ID already exists,
-// it is replaced atomically (upsert semantics).
+// Add indexes a single-field document by ID. If a document with the same ID
+// already exists, it is replaced atomically (upsert semantics).
 func (idx *Index) Add(id, text string) error {
 	return idx.core.Upsert(id, text)
 }
 
-// AddBatch indexes a slice of documents sequentially, stopping at the first error.
+// AddBatch indexes a slice of single-field documents sequentially, stopping at
+// the first error.
 func (idx *Index) AddBatch(docs []Document) error {
 	for _, doc := range docs {
 		if err := idx.core.Upsert(doc.ID, doc.Text); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// AddFields indexes a multi-field document by ID. If a document with the same
+// ID already exists, it is replaced atomically (upsert semantics).
+func (idx *Index) AddFields(id string, fields map[string]string) error {
+	return idx.core.UpsertFields(id, fields)
+}
+
+// AddFieldsBatch indexes a slice of multi-field documents sequentially,
+// stopping at the first error.
+func (idx *Index) AddFieldsBatch(docs []FieldDocument) error {
+	for _, doc := range docs {
+		if err := idx.core.UpsertFields(doc.ID, doc.Fields); err != nil {
 			return err
 		}
 	}
@@ -169,6 +194,12 @@ func (idx *Index) Count() int {
 	return idx.core.Count()
 }
 
+// FieldWeights returns a copy of all registered field names and their default
+// BM25F weights.
+func (idx *Index) FieldWeights() map[string]float64 {
+	return idx.core.FieldWeights()
+}
+
 // Suggest returns up to limit indexed terms matching the prefix of the final
 // analyzed token in prefix, ordered by document frequency for autocomplete UIs.
 // A zero or negative limit defaults to 5.
@@ -180,8 +211,8 @@ func (idx *Index) Suggest(prefix string, limit int) []string {
 }
 
 // Search queries the index and returns matching documents sorted by descending
-// relevance score. Passing nil for opts uses default zero-config settings
-// (OR mode, FuzzyAuto, last-term prefix expansion enabled, limit 10).
+// BM25/BM25F relevance score. Passing nil for opts uses default zero-config
+// settings (OR mode, FuzzyAuto, last-term prefix expansion enabled, limit 10).
 func (idx *Index) Search(query string, opts *SearchOptions) []Hit {
 	params := index.SearchParams{
 		Limit: defaultSearchLimit,
@@ -195,6 +226,8 @@ func (idx *Index) Search(query string, opts *SearchOptions) []Hit {
 		params.MatchAll = opts.MatchAll
 		params.Fuzzy = toInternalFuzzyMode(opts.Fuzzy)
 		params.DisablePrefix = opts.DisablePrefix
+		params.Fields = opts.Fields
+		params.FieldWeights = opts.FieldWeights
 	}
 
 	scored := idx.core.Search(query, params)

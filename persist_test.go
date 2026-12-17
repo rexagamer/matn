@@ -92,6 +92,62 @@ func TestOpenSaveRoundTripWithCompaction(t *testing.T) {
 	}
 }
 
+func TestOpenSaveMultiFieldRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "multifield.idx")
+	weights := map[string]float64{
+		"title":       3.0,
+		"category":    2.5,
+		"description": 1.0,
+	}
+
+	idx, err := matn.Open(path, matn.WithFieldWeights(weights))
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+
+	_ = idx.AddFieldsBatch([]matn.FieldDocument{
+		{
+			ID: "101",
+			Fields: map[string]string{
+				"title":       "گوشی موبایل سامسونگ گلکسی S24 اولترا",
+				"category":    "گوشی موبایل",
+				"description": "حافظه 256 گیگابایت",
+			},
+		},
+		{
+			ID: "103",
+			Fields: map[string]string{
+				"title":       "قاب سیلیکونی اصلی گوشی‌های سامسونگ گلکسی S24",
+				"category":    "لوازم جانبی موبایل",
+				"description": "محافظ ضد ضربه",
+			},
+		},
+	})
+
+	wantHits := idx.Search("گوشي سامسنگ", nil)
+	wantScoped := idx.Search("گوشی", &matn.SearchOptions{Fields: []string{"category"}})
+
+	if err := idx.Save(); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	// Open without passing WithFieldWeights; stored v2 schema weights must be restored.
+	reloaded, err := matn.Open(path)
+	if err != nil {
+		t.Fatalf("Open(reload) failed: %v", err)
+	}
+
+	if gotWeights := reloaded.FieldWeights(); !reflect.DeepEqual(gotWeights, weights) {
+		t.Errorf("FieldWeights mismatch: got %+v, want %+v", gotWeights, weights)
+	}
+	if gotHits := reloaded.Search("گوشي سامسنگ", nil); !reflect.DeepEqual(gotHits, wantHits) {
+		t.Errorf("multi-field hits mismatch after reload:\ngot:  %+v\nwant: %+v", gotHits, wantHits)
+	}
+	if gotScoped := reloaded.Search("گوشی", &matn.SearchOptions{Fields: []string{"category"}}); !reflect.DeepEqual(gotScoped, wantScoped) {
+		t.Errorf("field-scoped hits mismatch after reload:\ngot:  %+v\nwant: %+v", gotScoped, wantScoped)
+	}
+}
+
 func TestOpenRestoresHeaderSettings(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "custom.idx")
 
@@ -197,12 +253,15 @@ func TestPersistenceErrors(t *testing.T) {
 
 func TestConcurrentSearchDuringSave(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "concurrent.idx")
-	idx, err := matn.Open(path)
+	idx, err := matn.Open(path, matn.WithFieldWeights(map[string]float64{"title": 3.0, "category": 2.0}))
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)
 	}
 	for i := 0; i < 50; i++ {
-		_ = idx.Add(fmt.Sprintf("p-%d", i), fmt.Sprintf("گوشی موبایل سامسونگ مدل %d", i))
+		_ = idx.AddFields(fmt.Sprintf("p-%d", i), map[string]string{
+			"title":    fmt.Sprintf("گوشی موبایل سامسونگ مدل %d", i),
+			"category": "گوشی موبایل",
+		})
 	}
 
 	var wg sync.WaitGroup
@@ -236,7 +295,10 @@ func TestConcurrentSearchDuringSave(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 50; i++ {
-			_ = idx.Add(fmt.Sprintf("p-%d", i), fmt.Sprintf("گوشی موبایل شیائومی مدل %d", i))
+			_ = idx.AddFields(fmt.Sprintf("p-%d", i), map[string]string{
+				"title":    fmt.Sprintf("گوشی موبایل شیائومی مدل %d", i),
+				"category": "گوشی موبایل",
+			})
 		}
 	}()
 
@@ -244,7 +306,7 @@ func TestConcurrentSearchDuringSave(t *testing.T) {
 }
 
 func BenchmarkSave10k(b *testing.B) {
-	idx := newBenchIndex10k()
+	idx := newBenchMultiFieldIndex10k()
 	path := filepath.Join(b.TempDir(), "bench10k.idx")
 
 	b.ResetTimer()
@@ -261,7 +323,7 @@ func BenchmarkSave10k(b *testing.B) {
 }
 
 func BenchmarkOpen10k(b *testing.B) {
-	idx := newBenchIndex10k()
+	idx := newBenchMultiFieldIndex10k()
 	path := filepath.Join(b.TempDir(), "bench10k.idx")
 	if err := idx.SaveTo(path); err != nil {
 		b.Fatal(err)

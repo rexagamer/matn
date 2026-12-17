@@ -1,6 +1,7 @@
 package matn_test
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"testing"
@@ -111,6 +112,64 @@ func TestFuzzyAndPrefixEndToEnd(t *testing.T) {
 	}
 }
 
+func TestMultiFieldShopRankingAndScoping(t *testing.T) {
+	idx := matn.New(matn.WithFieldWeights(map[string]float64{
+		"title":       3.0,
+		"category":    2.5,
+		"description": 1.0,
+	}))
+
+	err := idx.AddFieldsBatch([]matn.FieldDocument{
+		{
+			ID: "101",
+			Fields: map[string]string{
+				"title":       "گوشی موبایل سامسونگ گلکسی S24 اولترا 256 گیگابایت",
+				"category":    "گوشی موبایل",
+				"description": "پرچمدار سامسونگ با نمایشگر امولد و قلم استایلوس",
+			},
+		},
+		{
+			ID: "103",
+			Fields: map[string]string{
+				"title":       "قاب سیلیکونی اصلی گوشی‌های سامسونگ گلکسی S24",
+				"category":    "لوازم جانبی موبایل",
+				"description": "محافظ ضد ضربه سیلیکونی برای گوشی سامسونگ",
+			},
+		},
+		{
+			ID: "106",
+			Fields: map[string]string{
+				"title":       "لپ‌تاپ اپل مک‌بوک ایر M3",
+				"category":    "لپ‌تاپ",
+				"description": "مناسب برنامه‌نویسی و طراحی سبک",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AddFieldsBatch failed: %v", err)
+	}
+
+	// Primary smartphone must outrank the phone case even with a typo and shorter case title.
+	hits := idx.Search("گوشي سامسنگ", nil)
+	if len(hits) < 2 || hits[0].ID != "101" {
+		t.Fatalf("expected phone 101 to rank first, got %+v", hits)
+	}
+
+	// Field scoping finds description-only terms when targeting description.
+	descHits := idx.Search("برنامه نویسی", &matn.SearchOptions{Fields: []string{"description"}})
+	if len(descHits) != 1 || descHits[0].ID != "106" {
+		t.Errorf("description-scoped hits = %+v, want only ID 106", descHits)
+	}
+	if miss := idx.Search("برنامه نویسی", &matn.SearchOptions{Fields: []string{"title"}}); len(miss) != 0 {
+		t.Errorf("expected no hits in title field for description-only term, got %+v", miss)
+	}
+
+	// Validation error for empty field name.
+	if err := idx.AddFields("bad", map[string]string{"": "test"}); !errors.Is(err, matn.ErrEmptyFieldName) {
+		t.Errorf("AddFields with empty field name = %v, want ErrEmptyFieldName", err)
+	}
+}
+
 func TestFunctionalOptions(t *testing.T) {
 	idx := matn.New(
 		matn.WithBM25(1.5, 0.5),
@@ -142,6 +201,27 @@ func newBenchIndex10k() *matn.Index {
 	return idx
 }
 
+func newBenchMultiFieldIndex10k() *matn.Index {
+	idx := matn.New(matn.WithFieldWeights(map[string]float64{
+		"title":       3.0,
+		"category":    2.5,
+		"description": 1.0,
+	}))
+	brands := []string{"سامسونگ", "اپل", "شیائومی", "لنوو", "ایسوس", "سونی"}
+	categories := []string{"گوشی موبایل", "لپ‌تاپ", "هدفون بلوتوثی", "ساعت هوشمند", "تبلت", "لوازم جانبی"}
+
+	for i := 0; i < 10_000; i++ {
+		cat := categories[i%len(categories)]
+		brand := brands[i%len(brands)]
+		_ = idx.AddFields(fmt.Sprintf("prod-%d", i), map[string]string{
+			"title":       fmt.Sprintf("%s %s مدل %d", cat, brand, 100+i%50),
+			"category":    cat,
+			"description": fmt.Sprintf("حافظه %d گیگابایت گارانتی اصلی %s", 64*(1+i%4), brand),
+		})
+	}
+	return idx
+}
+
 func BenchmarkSearch10kExact(b *testing.B) {
 	idx := newBenchIndex10k()
 	opts := &matn.SearchOptions{Limit: 10, Fuzzy: matn.FuzzyOff, DisablePrefix: true}
@@ -153,6 +233,15 @@ func BenchmarkSearch10kExact(b *testing.B) {
 
 func BenchmarkSearch10kFuzzyTypo(b *testing.B) {
 	idx := newBenchIndex10k()
+	opts := &matn.SearchOptions{Limit: 10}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = idx.Search("گوشي سامسنگ حافظه 256", opts)
+	}
+}
+
+func BenchmarkSearch10kMultiField(b *testing.B) {
+	idx := newBenchMultiFieldIndex10k()
 	opts := &matn.SearchOptions{Limit: 10}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

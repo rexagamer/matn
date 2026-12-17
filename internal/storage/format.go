@@ -1,12 +1,23 @@
-// Package storage implements a zero-dependency binary persistence format (.idx)
-// with Delta + Varint posting list compression, CRC32 integrity verification,
-// and crash-safe atomic file I/O.
+// Package storage implements the zero-dependency binary v2 persistence format (.idx)
+// with multi-field schema metadata, Delta + Varint posting list compression,
+// CRC32 integrity verification, and crash-safe atomic file I/O.
 package storage
 
 import "errors"
 
-// FormatVersion is the current binary .idx format version.
-const FormatVersion uint16 = 1
+const (
+	// FormatVersion is the current multi-field binary .idx format version.
+	FormatVersion uint16 = 2
+
+	// DefaultFieldName is the implicit field assigned to single-field documents.
+	DefaultFieldName = "_default"
+
+	// DefaultFieldWeight is the default BM25F weight for unconfigured fields.
+	DefaultFieldWeight = 1.0
+
+	// MaxFields caps the number of distinct fields addressable by uint8 FieldID.
+	MaxFields = 256
+)
 
 const (
 	// HeaderSize is the fixed byte length of the binary .idx header.
@@ -18,8 +29,8 @@ const (
 	FlagDisableStopwords uint16 = 1 << 0
 	knownFlagsMask       uint16 = FlagDisableStopwords
 
-	// maxStringLen caps individual term and document ID byte lengths on read
-	// to protect against OOM allocations from malformed files.
+	// maxStringLen caps individual term, field name, and document ID byte
+	// lengths on read to protect against OOM allocations from malformed files.
 	maxStringLen = 1 << 20 // 1 MiB
 
 	// maxPrealloc caps initial slice pre-allocation capacities before payload

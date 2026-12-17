@@ -18,13 +18,19 @@ const (
 	FuzzyMax2
 )
 
-// Document represents a single record passed to Index.AddBatch.
+// Document represents a single-field record passed to Index.AddBatch.
 type Document struct {
 	ID   string
 	Text string
 }
 
-// Hit represents a search result paired with its BM25 relevance score.
+// FieldDocument represents a multi-field record passed to Index.AddFieldsBatch.
+type FieldDocument struct {
+	ID     string
+	Fields map[string]string
+}
+
+// Hit represents a search result paired with its BM25/BM25F relevance score.
 type Hit struct {
 	ID    string
 	Score float64
@@ -47,4 +53,11 @@ type SearchOptions struct {
 	// DisablePrefix turns off automatic prefix expansion on the final analyzed
 	// query term (search-as-you-type behavior).
 	DisablePrefix bool
+
+	// Fields restricts matching and scoring to the listed field names when non-empty.
+	Fields []string
+
+	// FieldWeights overrides default field weights for this query only without
+	// modifying the index schema or requiring re-indexing.
+	FieldWeights map[string]float64
 }

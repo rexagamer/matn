@@ -9,17 +9,19 @@ import (
 
 	"github.com/rexagamer/matn/internal/analysis"
 	"github.com/rexagamer/matn/internal/rank"
+	"github.com/rexagamer/matn/internal/storage"
 )
 
-func newTestIndex() *InvertedIndex {
+func newTestIndex(fieldWeights map[string]float64) *InvertedIndex {
 	return NewInvertedIndex(
 		analysis.NewDefaultAnalyzer(true),
 		rank.NewBM25(rank.DefaultK1, rank.DefaultB),
+		fieldWeights,
 	)
 }
 
 func TestUpsertAndDelete(t *testing.T) {
-	idx := newTestIndex()
+	idx := newTestIndex(nil)
 
 	if err := idx.Upsert("", "متن تست"); !errors.Is(err, ErrEmptyID) {
 		t.Fatalf("expected ErrEmptyID, got %v", err)
@@ -57,7 +59,7 @@ func TestUpsertAndDelete(t *testing.T) {
 }
 
 func TestSearchORAndAND(t *testing.T) {
-	idx := newTestIndex()
+	idx := newTestIndex(nil)
 	_ = idx.Upsert("1", "گوشی سامسونگ گلکسی مشکی")
 	_ = idx.Upsert("2", "قاب گوشی مشکی")
 	_ = idx.Upsert("3", "شارژر سامسونگ")
@@ -79,7 +81,7 @@ func TestSearchORAndAND(t *testing.T) {
 }
 
 func TestFuzzyPrefixAndSuggest(t *testing.T) {
-	idx := newTestIndex()
+	idx := newTestIndex(nil)
 	_ = idx.Upsert("1", "گوشی موبایل سامسونگ گلکسی")
 	_ = idx.Upsert("2", "قاب گوشی مشکی")
 	_ = idx.Upsert("3", "شارژر سامسونگ")
@@ -134,7 +136,7 @@ func TestFuzzyPrefixAndSuggest(t *testing.T) {
 }
 
 func TestExactRanksAboveFuzzyAndDisjunctionMax(t *testing.T) {
-	idx := newTestIndex()
+	idx := newTestIndex(nil)
 	_ = idx.Upsert("exact", "گوشی موبایل سامسونگ")
 	_ = idx.Upsert("fuzzy", "گوشی موبایل سامسونک")
 
@@ -144,7 +146,7 @@ func TestExactRanksAboveFuzzyAndDisjunctionMax(t *testing.T) {
 	}
 
 	// Verify Disjunction Max takes the best expansion per query token rather than summing.
-	dmaxIdx := newTestIndex()
+	dmaxIdx := newTestIndex(nil)
 	_ = dmaxIdx.Upsert("single", "سامسونگ")
 	_ = dmaxIdx.Upsert("both", "سامسونگ سامسونک")
 
@@ -154,18 +156,95 @@ func TestExactRanksAboveFuzzyAndDisjunctionMax(t *testing.T) {
 	}
 }
 
+func TestMultiFieldBM25FRankingAndScoping(t *testing.T) {
+	idx := newTestIndex(map[string]float64{
+		"title":       3.0,
+		"category":    2.5,
+		"description": 1.0,
+	})
+
+	_ = idx.UpsertFields("101", map[string]string{
+		"title":       "گوشی موبایل سامسونگ گلکسی S24 اولترا 256 گیگابایت",
+		"category":    "گوشی موبایل",
+		"description": "پرچمدار سامسونگ با نمایشگر امولد باتری قوی",
+	})
+	_ = idx.UpsertFields("103", map[string]string{
+		"title":       "قاب سیلیکونی اصلی گوشی‌های سامسونگ گلکسی S24",
+		"category":    "لوازم جانبی موبایل",
+		"description": "محافظ ضد ضربه مناسب گوشی سامسونگ",
+	})
+
+	// Primary product must outrank accessory even though the accessory has a shorter title.
+	hits := idx.Search("گوشي سامسونگ s24", SearchParams{Limit: 5})
+	if len(hits) != 2 || hits[0].ID != "101" || hits[0].Score <= hits[1].Score {
+		t.Fatalf("expected phone (101) to outrank case (103), got %+v", hits)
+	}
+
+	// Field scoping restricts matching to the specified field only.
+	catHits := idx.Search("گوشی", SearchParams{Limit: 5, Fields: []string{"category"}})
+	if len(catHits) != 1 || catHits[0].ID != "101" {
+		t.Errorf("category-scoped search = %+v, want only ID 101", catHits)
+	}
+
+	// Querying a nonexistent field returns nil.
+	if miss := idx.Search("گوشی", SearchParams{Limit: 5, Fields: []string{"unknown"}}); miss != nil {
+		t.Errorf("expected nil for unknown field filter, got %+v", miss)
+	}
+
+	// Per-query weight override can boost description above title/category without re-indexing.
+	overrideHits := idx.Search("گوشی", SearchParams{
+		Limit: 5,
+		FieldWeights: map[string]float64{
+			"title":       0.1,
+			"category":    0.1,
+			"description": 10.0,
+		},
+	})
+	if len(overrideHits) != 2 || overrideHits[0].ID != "103" {
+		t.Errorf("expected weight override to boost 103 (matches description), got %+v", overrideHits)
+	}
+}
+
+func TestMultiFieldValidationAndLimit(t *testing.T) {
+	idx := newTestIndex(nil)
+
+	if err := idx.UpsertFields("1", map[string]string{"": "text"}); !errors.Is(err, ErrEmptyFieldName) {
+		t.Errorf("expected ErrEmptyFieldName, got %v", err)
+	}
+
+	// Fill up to MaxFields distinct fields and verify the 257th field fails cleanly.
+	maxFields := make(map[string]string, storage.MaxFields)
+	for i := 0; i < storage.MaxFields; i++ {
+		maxFields[fmt.Sprintf("f%03d", i)] = "گوشی"
+	}
+	if err := idx.UpsertFields("doc-full", maxFields); err != nil {
+		t.Fatalf("UpsertFields with MaxFields failed: %v", err)
+	}
+
+	if err := idx.UpsertFields("doc-overflow", map[string]string{"extra_field": "گوشی"}); !errors.Is(err, ErrTooManyFields) {
+		t.Errorf("expected ErrTooManyFields, got %v", err)
+	}
+}
+
 func TestConcurrencySafety(t *testing.T) {
-	idx := newTestIndex()
+	idx := newTestIndex(map[string]float64{"title": 3.0, "category": 2.0})
 
 	var wg sync.WaitGroup
-	// Launch 4 concurrent writer goroutines performing upserts and deletes.
+	// Launch 4 concurrent writer goroutines performing single- and multi-field upserts and deletes.
 	for w := 0; w < 4; w++ {
 		wg.Add(1)
 		go func(worker int) {
 			defer wg.Done()
 			for i := 0; i < 100; i++ {
 				id := fmt.Sprintf("doc-%d-%d", worker, i%25)
-				_ = idx.Upsert(id, fmt.Sprintf("گوشی موبایل سامسونگ مدل %d", i))
+				if i%2 == 0 {
+					_ = idx.UpsertFields(id, map[string]string{
+						"title":    fmt.Sprintf("گوشی موبایل سامسونگ مدل %d", i),
+						"category": "گوشی موبایل",
+					})
+				} else {
+					_ = idx.Upsert(id, fmt.Sprintf("گوشی موبایل شیائومی مدل %d", i))
+				}
 				if i%10 == 0 {
 					idx.Delete(id)
 				}
@@ -173,15 +252,18 @@ func TestConcurrencySafety(t *testing.T) {
 		}(w)
 	}
 
-	// Launch 4 concurrent reader goroutines executing exact/fuzzy searches, Suggest, and Count.
+	// Launch 4 concurrent reader goroutines executing searches, Suggest, Count, and ExportSnapshot.
 	for r := 0; r < 4; r++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for i := 0; i < 200; i++ {
+			for i := 0; i < 150; i++ {
 				_ = idx.Search("گوشی سامسنگ", SearchParams{Limit: 5})
 				_ = idx.Suggest("سا", 5)
 				_ = idx.Count()
+				if i%25 == 0 {
+					_ = idx.ExportSnapshot(false)
+				}
 			}
 		}()
 	}

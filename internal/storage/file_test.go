@@ -26,15 +26,28 @@ func TestSaveAndLoadFileAtomicOverwrite(t *testing.T) {
 		t.Fatalf("first round-trip mismatch:\ngot:  %+v\nwant: %+v", got, first)
 	}
 
-	// Atomically overwrite with an updated snapshot.
+	// Atomically overwrite with an updated multi-field snapshot.
 	second := &Snapshot{
 		BM25K1:           1.4,
 		BM25B:            0.6,
 		DisableStopwords: false,
 		TotalTokens:      3,
-		Docs:             []DocRecord{{ExternalID: "only-doc", Length: 3}},
+		Fields: []FieldSchema{
+			{Name: DefaultFieldName, Weight: DefaultFieldWeight, TotalTokens: 3},
+		},
+		Docs: []DocRecord{
+			{
+				ExternalID:   "only-doc",
+				FieldLengths: []FieldLen{{FieldID: 0, Length: 3}},
+			},
+		},
 		Terms: []TermRecord{
-			{Term: "ایفون", Postings: []Posting{{DocID: 0, TF: 1}}},
+			{
+				Term: "ایفون",
+				Postings: []FieldPosting{
+					{DocID: 0, Fields: []FieldTF{{FieldID: 0, TF: 1}}},
+				},
+			},
 		},
 	}
 	if err := SaveFile(path, second); err != nil {
