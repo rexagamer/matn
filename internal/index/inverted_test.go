@@ -3,7 +3,9 @@ package index
 import (
 	"errors"
 	"fmt"
+	"math/rand"
 	"reflect"
+	"sort"
 	"sync"
 	"testing"
 
@@ -226,6 +228,125 @@ func TestMultiFieldValidationAndLimit(t *testing.T) {
 	}
 }
 
+func TestTopKHeapMatchesBruteForce(t *testing.T) {
+	// Direct oracle test on selectTopKLocked with deliberate score ties.
+	rng := rand.New(rand.NewSource(42))
+	const total = 250
+
+	idx := newTestIndex(nil)
+	idx.intToExt = make([]string, total)
+	scores := make([]float64, total)
+	touched := make([]uint32, total)
+	reference := make([]ScoredDoc, total)
+
+	for i := 0; i < total; i++ {
+		extID := fmt.Sprintf("doc-%03d", rng.Intn(total*4))
+		// Ensure unique external IDs.
+		extID = fmt.Sprintf("%s-%03d", extID, i)
+		score := float64(rng.Intn(25)) * 0.25 // Frequent ties to exercise ID tie-breaking.
+
+		idx.intToExt[i] = extID
+		scores[i] = score
+		touched[i] = uint32(i)
+		reference[i] = ScoredDoc{ID: extID, Score: score}
+	}
+
+	sort.Slice(reference, func(i, j int) bool {
+		if reference[i].Score == reference[j].Score {
+			return reference[i].ID < reference[j].ID
+		}
+		return reference[i].Score > reference[j].Score
+	})
+
+	for _, limit := range []int{1, 2, 5, 10, 50, total - 1, total, total + 10, 0} {
+		got := idx.selectTopKLocked(touched, scores, limit)
+		wantLen := total
+		if limit > 0 && limit < total {
+			wantLen = limit
+		}
+		want := reference[:wantLen]
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("selectTopKLocked(limit=%d) mismatch:\ngot:  %+v\nwant: %+v", limit, got[:min(5, len(got))], want[:min(5, len(want))])
+		}
+	}
+
+	// End-to-end oracle check comparing limited Search against unlimited Search.
+	searchIdx := newTestIndex(map[string]float64{"title": 3.0, "category": 2.0})
+	for i := 0; i < 120; i++ {
+		_ = searchIdx.UpsertFields(fmt.Sprintf("p-%03d", i), map[string]string{
+			"title":    fmt.Sprintf("گوشی موبایل سامسونگ مدل %d", i%7),
+			"category": "گوشی موبایل",
+		})
+	}
+	full := searchIdx.Search("گوشي سامسنگ", SearchParams{Limit: 0})
+	for _, limit := range []int{1, 3, 10, 25} {
+		got := searchIdx.Search("گوشي سامسنگ", SearchParams{Limit: limit})
+		if !reflect.DeepEqual(got, full[:limit]) {
+			t.Errorf("Search(limit=%d) != full[:%d]", limit, limit)
+		}
+	}
+}
+
+func TestFreeIDReuseAndANDAdaptiveIntersection(t *testing.T) {
+	idx := newTestIndex(map[string]float64{"title": 3.0, "tag": 1.0})
+
+	// Index 100 docs sharing a common term ("گوشی"), and only 3 docs with a rare term ("تیتانیوم").
+	for i := 0; i < 100; i++ {
+		tag := "معمولی"
+		if i == 10 || i == 50 || i == 90 {
+			tag = "تیتانیوم"
+		}
+		_ = idx.UpsertFields(fmt.Sprintf("item-%03d", i), map[string]string{
+			"title": fmt.Sprintf("گوشی موبایل سامسونگ سری %d", i),
+			"tag":   tag,
+		})
+	}
+
+	// Delete and re-insert to verify free-slot reuse keeps internal slice bounded.
+	for i := 0; i < 40; i++ {
+		idx.Delete(fmt.Sprintf("item-%03d", i))
+	}
+	for i := 0; i < 40; i++ {
+		tag := "معمولی"
+		if i == 10 {
+			tag = "تیتانیوم"
+		}
+		_ = idx.UpsertFields(fmt.Sprintf("item-%03d", i), map[string]string{
+			"title": fmt.Sprintf("گوشی موبایل سامسونگ سری %d", i),
+			"tag":   tag,
+		})
+	}
+	if len(idx.intToExt) != 100 {
+		t.Errorf("expected free-slot reuse to keep intToExt len=100, got %d", len(idx.intToExt))
+	}
+
+	// Adaptive AND intersection (3 rare docs vs 100 common docs) with exact mode.
+	exactAND := idx.Search("گوشی تیتانیوم", SearchParams{
+		Limit:         10,
+		MatchAll:      true,
+		Fuzzy:         FuzzyOff,
+		DisablePrefix: true,
+	})
+	if len(exactAND) != 3 {
+		t.Fatalf("adaptive AND exact hits = %+v, want 3 hits", exactAND)
+	}
+
+	// General AND intersection with field scoping.
+	scopedAND := idx.Search("تیتانیوم", SearchParams{
+		Limit:    10,
+		MatchAll: true,
+		Fields:   []string{"tag"},
+	})
+	if len(scopedAND) != 3 {
+		t.Fatalf("field-scoped AND hits = %+v, want 3 hits", scopedAND)
+	}
+
+	// Non-matching AND query returns nil cleanly.
+	if miss := idx.Search("گوشی ناموجود", SearchParams{Limit: 10, MatchAll: true, Fuzzy: FuzzyOff}); miss != nil {
+		t.Errorf("expected nil for unsatisfied AND query, got %+v", miss)
+	}
+}
+
 func TestConcurrencySafety(t *testing.T) {
 	idx := newTestIndex(map[string]float64{"title": 3.0, "category": 2.0})
 
@@ -252,13 +373,14 @@ func TestConcurrencySafety(t *testing.T) {
 		}(w)
 	}
 
-	// Launch 4 concurrent reader goroutines executing searches, Suggest, Count, and ExportSnapshot.
+	// Launch 4 concurrent reader goroutines executing OR/AND searches, Suggest, Count, and ExportSnapshot.
 	for r := 0; r < 4; r++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for i := 0; i < 150; i++ {
 				_ = idx.Search("گوشی سامسنگ", SearchParams{Limit: 5})
+				_ = idx.Search("گوشی موبایل", SearchParams{Limit: 5, MatchAll: true})
 				_ = idx.Suggest("سا", 5)
 				_ = idx.Count()
 				if i%25 == 0 {

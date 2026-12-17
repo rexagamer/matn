@@ -1,6 +1,6 @@
 // Package index implements a concurrency-safe in-memory multi-field inverted
 // index with BM25F scoring, integrated fuzzy matching, prefix/autocomplete
-// dictionaries, and v2 snapshot export/import for binary persistence.
+// dictionaries, Top-K min-heap selection, and v2 snapshot export/import.
 package index
 
 import (
@@ -89,6 +89,129 @@ type resolvedField struct {
 	tokens []string
 }
 
+type docPosting struct {
+	docID  uint32
+	fields []storage.FieldTF
+}
+
+// postingList stores a term's postings in a dense contiguous slice for fast
+// cache-friendly Search scans alongside an index map for O(1) swap-remove deletes.
+type postingList struct {
+	entries []docPosting
+	pos     map[uint32]int
+}
+
+func newPostingList(capacity int) *postingList {
+	if capacity < 1 {
+		capacity = 1
+	}
+	return &postingList{
+		entries: make([]docPosting, 0, capacity),
+		pos:     make(map[uint32]int, capacity),
+	}
+}
+
+func (pl *postingList) upsert(docID uint32, fields []storage.FieldTF) {
+	if idx, exists := pl.pos[docID]; exists {
+		pl.entries[idx].fields = fields
+		return
+	}
+	pl.pos[docID] = len(pl.entries)
+	pl.entries = append(pl.entries, docPosting{
+		docID:  docID,
+		fields: fields,
+	})
+}
+
+func (pl *postingList) remove(docID uint32) {
+	idx, exists := pl.pos[docID]
+	if !exists {
+		return
+	}
+	last := len(pl.entries) - 1
+	if idx != last {
+		moved := pl.entries[last]
+		pl.entries[idx] = moved
+		pl.pos[moved.docID] = idx
+	}
+	pl.entries[last] = docPosting{}
+	pl.entries = pl.entries[:last]
+	delete(pl.pos, docID)
+}
+
+type fieldScoringCtx struct {
+	allowed      []bool
+	weights      []float64
+	avgFieldLens []float64
+	totalDocs    int
+	allAllowed   bool
+}
+
+// searchScratch holds reusable per-query scoring buffers obtained from sync.Pool
+// so concurrent Search calls avoid repeated hash map and slice allocations.
+type searchScratch struct {
+	docScores      []float64
+	docStamps      []uint32
+	docMatchCounts []uint32
+	queryStamp     uint32
+	touchedDocs    []uint32
+
+	termBest    []float64
+	termStamps  []uint32
+	termStamp   uint32
+	termTouched []uint32
+
+	allowed      []bool
+	weights      []float64
+	avgFieldLens []float64
+
+	expandBest map[string]float64
+	expandPool []expandedTerm
+}
+
+func (sc *searchScratch) prepare(numSlots, fieldCount int) (uint32, fieldScoringCtx) {
+	if len(sc.docScores) < numSlots {
+		sc.docScores = make([]float64, numSlots)
+		sc.docStamps = make([]uint32, numSlots)
+		sc.docMatchCounts = make([]uint32, numSlots)
+		sc.termBest = make([]float64, numSlots)
+		sc.termStamps = make([]uint32, numSlots)
+	}
+	if len(sc.allowed) < fieldCount {
+		sc.allowed = make([]bool, fieldCount)
+		sc.weights = make([]float64, fieldCount)
+		sc.avgFieldLens = make([]float64, fieldCount)
+	}
+	if sc.expandBest == nil {
+		sc.expandBest = make(map[string]float64, 32)
+	}
+
+	sc.queryStamp++
+	if sc.queryStamp == 0 {
+		clear(sc.docStamps)
+		sc.queryStamp = 1
+	}
+
+	sc.touchedDocs = sc.touchedDocs[:0]
+	sc.expandPool = sc.expandPool[:0]
+
+	return sc.queryStamp, fieldScoringCtx{
+		allowed:      sc.allowed[:fieldCount],
+		weights:      sc.weights[:fieldCount],
+		avgFieldLens: sc.avgFieldLens[:fieldCount],
+	}
+}
+
+func (sc *searchScratch) nextTermStamp() uint32 {
+	sc.termStamp++
+	if sc.termStamp == 0 {
+		clear(sc.termStamps)
+		sc.termStamp = 1
+	}
+	sc.termTouched = sc.termTouched[:0]
+	return sc.termStamp
+}
+
 // InvertedIndex stores multi-field term postings alongside a BK-Tree and Trie
 // in memory, supporting concurrent reads and serialized writes.
 type InvertedIndex struct {
@@ -103,23 +226,22 @@ type InvertedIndex struct {
 	fieldTokens    []uint64
 	fieldDocCounts []int
 
-	nextID   uint32
-	extToInt map[string]uint32
-	intToExt map[uint32]string
+	// Dense internal docID tables with free-slot reuse for O(1) lookup during Search.
+	extToInt     map[string]uint32
+	intToExt     []string
+	docTerms     [][]string
+	docFieldLens [][]storage.FieldLen
+	freeIDs      []uint32
 
-	// postings maps Term -> InternalDocID -> sorted per-field term frequencies.
-	postings map[string]map[uint32][]storage.FieldTF
+	// postings maps Term -> dense postingList.
+	postings map[string]*postingList
 
 	// bkTree and trie track the active vocabulary for fuzzy and prefix lookups.
 	bkTree *dict.BKTree
 	trie   *dict.Trie
 
-	// docTerms tracks unique terms per document to support O(k) delete and upsert.
-	docTerms map[uint32][]string
-
-	// docFieldLens tracks sparse, FieldID-sorted token counts per document.
-	docFieldLens map[uint32][]storage.FieldLen
-	totalTokens  uint64
+	totalTokens uint64
+	scratchPool sync.Pool
 }
 
 // NewInvertedIndex creates an empty InvertedIndex with optional pre-configured
@@ -127,16 +249,13 @@ type InvertedIndex struct {
 // are ignored.
 func NewInvertedIndex(analyzer analysis.Analyzer, scorer rank.BM25, fieldWeights map[string]float64) *InvertedIndex {
 	idx := &InvertedIndex{
-		analyzer:     analyzer,
-		scorer:       scorer,
-		fieldIDs:     make(map[string]uint8),
-		extToInt:     make(map[string]uint32),
-		intToExt:     make(map[uint32]string),
-		postings:     make(map[string]map[uint32][]storage.FieldTF),
-		bkTree:       dict.NewBKTree(),
-		trie:         dict.NewTrie(),
-		docTerms:     make(map[uint32][]string),
-		docFieldLens: make(map[uint32][]storage.FieldLen),
+		analyzer: analyzer,
+		scorer:   scorer,
+		fieldIDs: make(map[string]uint8),
+		extToInt: make(map[string]uint32),
+		postings: make(map[string]*postingList),
+		bkTree:   dict.NewBKTree(),
+		trie:     dict.NewTrie(),
 	}
 
 	if len(fieldWeights) > 0 {
@@ -157,6 +276,23 @@ func NewInvertedIndex(analyzer analysis.Analyzer, scorer rank.BM25, fieldWeights
 	}
 
 	return idx
+}
+
+func (idx *InvertedIndex) getScratch() *searchScratch {
+	if v := idx.scratchPool.Get(); v != nil {
+		return v.(*searchScratch)
+	}
+	return &searchScratch{}
+}
+
+func (idx *InvertedIndex) putScratch(sc *searchScratch) {
+	// Release string references before returning scratch buffers to the pool.
+	clear(sc.expandPool)
+	sc.expandPool = sc.expandPool[:0]
+	clear(sc.expandBest)
+	sc.touchedDocs = sc.touchedDocs[:0]
+	sc.termTouched = sc.termTouched[:0]
+	idx.scratchPool.Put(sc)
 }
 
 func (idx *InvertedIndex) registerFieldLocked(name string, weight float64) uint8 {
@@ -192,29 +328,27 @@ func (idx *InvertedIndex) ExportSnapshot(disableStopwords bool) *storage.Snapsho
 		}
 	}
 
-	docCount := len(idx.intToExt)
-	liveIDs := make([]uint32, 0, docCount)
-	for id := range idx.intToExt {
-		liveIDs = append(liveIDs, id)
-	}
-	sort.Slice(liveIDs, func(i, j int) bool {
-		return liveIDs[i] < liveIDs[j]
-	})
-
-	oldToNew := make(map[uint32]uint32, docCount)
+	docCount := len(idx.extToInt)
+	oldToNew := make([]uint32, len(idx.intToExt))
 	var docs []storage.DocRecord
 	if docCount > 0 {
 		docs = make([]storage.DocRecord, docCount)
 	}
-	for newIdx, oldID := range liveIDs {
+
+	newIdx := 0
+	for oldID, extID := range idx.intToExt {
+		if extID == "" {
+			continue
+		}
 		oldToNew[oldID] = uint32(newIdx)
 		origLens := idx.docFieldLens[oldID]
 		lensCopy := make([]storage.FieldLen, len(origLens))
 		copy(lensCopy, origLens)
 		docs[newIdx] = storage.DocRecord{
-			ExternalID:   idx.intToExt[oldID],
+			ExternalID:   extID,
 			FieldLengths: lensCopy,
 		}
+		newIdx++
 	}
 
 	termKeys := make([]string, 0, len(idx.postings))
@@ -228,19 +362,19 @@ func (idx *InvertedIndex) ExportSnapshot(disableStopwords bool) *storage.Snapsho
 		terms = make([]storage.TermRecord, 0, len(termKeys))
 	}
 	for _, term := range termKeys {
-		postingMap := idx.postings[term]
-		if len(postingMap) == 0 {
+		pl := idx.postings[term]
+		if len(pl.entries) == 0 {
 			continue
 		}
 
-		postings := make([]storage.FieldPosting, 0, len(postingMap))
-		for oldID, fTFs := range postingMap {
-			fCopy := make([]storage.FieldTF, len(fTFs))
-			copy(fCopy, fTFs)
-			postings = append(postings, storage.FieldPosting{
-				DocID:  oldToNew[oldID],
+		postings := make([]storage.FieldPosting, len(pl.entries))
+		for i, entry := range pl.entries {
+			fCopy := make([]storage.FieldTF, len(entry.fields))
+			copy(fCopy, entry.fields)
+			postings[i] = storage.FieldPosting{
+				DocID:  oldToNew[entry.docID],
 				Fields: fCopy,
-			})
+			}
 		}
 		sort.Slice(postings, func(i, j int) bool {
 			return postings[i].DocID < postings[j].DocID
@@ -287,14 +421,13 @@ func LoadSnapshot(snap *storage.Snapshot, analyzer analysis.Analyzer) (*Inverted
 		fieldWeights:   make([]float64, fieldCount),
 		fieldTokens:    make([]uint64, fieldCount),
 		fieldDocCounts: make([]int, fieldCount),
-		nextID:         uint32(docCount),
 		extToInt:       make(map[string]uint32, docCount),
-		intToExt:       make(map[uint32]string, docCount),
-		postings:       make(map[string]map[uint32][]storage.FieldTF, termCount),
+		intToExt:       make([]string, docCount),
+		docTerms:       make([][]string, docCount),
+		docFieldLens:   make([][]storage.FieldLen, docCount),
+		postings:       make(map[string]*postingList, termCount),
 		bkTree:         dict.NewBKTree(),
 		trie:           dict.NewTrie(),
-		docTerms:       make(map[uint32][]string, docCount),
-		docFieldLens:   make(map[uint32][]storage.FieldLen, docCount),
 		totalTokens:    snap.TotalTokens,
 	}
 
@@ -348,7 +481,7 @@ func LoadSnapshot(snap *storage.Snapshot, analyzer analysis.Analyzer) (*Inverted
 			continue
 		}
 
-		postingMap := make(map[uint32][]storage.FieldTF, len(tr.Postings))
+		pl := newPostingList(len(tr.Postings))
 		for _, p := range tr.Postings {
 			if int(p.DocID) >= docCount || len(p.Fields) == 0 {
 				return nil, fmt.Errorf("%w: invalid posting for term %q", storage.ErrCorruptData, tr.Term)
@@ -360,13 +493,13 @@ func LoadSnapshot(snap *storage.Snapshot, analyzer analysis.Analyzer) (*Inverted
 				}
 				fCopy[j] = ft
 			}
-			postingMap[p.DocID] = fCopy
+			pl.upsert(p.DocID, fCopy)
 			idx.docTerms[p.DocID] = append(idx.docTerms[p.DocID], tr.Term)
 		}
 
-		idx.postings[tr.Term] = postingMap
+		idx.postings[tr.Term] = pl
 		idx.bkTree.Add(tr.Term)
-		idx.trie.SetDocFreq(tr.Term, len(postingMap))
+		idx.trie.SetDocFreq(tr.Term, len(pl.entries))
 	}
 
 	return idx, nil
@@ -447,8 +580,16 @@ func (idx *InvertedIndex) UpsertFields(id string, fields map[string]string) erro
 		return resolved[i].id < resolved[j].id
 	})
 
-	internalID := idx.nextID
-	idx.nextID++
+	var internalID uint32
+	if n := len(idx.freeIDs); n > 0 {
+		internalID = idx.freeIDs[n-1]
+		idx.freeIDs = idx.freeIDs[:n-1]
+	} else {
+		internalID = uint32(len(idx.intToExt))
+		idx.intToExt = append(idx.intToExt, "")
+		idx.docTerms = append(idx.docTerms, nil)
+		idx.docFieldLens = append(idx.docFieldLens, nil)
+	}
 
 	idx.extToInt[id] = internalID
 	idx.intToExt[internalID] = id
@@ -482,14 +623,14 @@ func (idx *InvertedIndex) UpsertFields(id string, fields map[string]string) erro
 
 	uniqueTerms := make([]string, 0, len(termFieldTFs))
 	for term, fTFs := range termFieldTFs {
-		posting, ok := idx.postings[term]
+		pl, ok := idx.postings[term]
 		if !ok {
-			posting = make(map[uint32][]storage.FieldTF)
-			idx.postings[term] = posting
+			pl = newPostingList(4)
+			idx.postings[term] = pl
 			idx.bkTree.Add(term)
 		}
-		posting[internalID] = fTFs
-		idx.trie.SetDocFreq(term, len(posting))
+		pl.upsert(internalID, fTFs)
+		idx.trie.SetDocFreq(term, len(pl.entries))
 		uniqueTerms = append(uniqueTerms, term)
 	}
 
@@ -512,9 +653,9 @@ func (idx *InvertedIndex) deleteLocked(id string) bool {
 	}
 
 	for _, term := range idx.docTerms[internalID] {
-		if posting, exists := idx.postings[term]; exists {
-			delete(posting, internalID)
-			newDF := len(posting)
+		if pl, exists := idx.postings[term]; exists {
+			pl.remove(internalID)
+			newDF := len(pl.entries)
 			if newDF == 0 {
 				delete(idx.postings, term)
 				idx.bkTree.Remove(term)
@@ -529,9 +670,10 @@ func (idx *InvertedIndex) deleteLocked(id string) bool {
 		idx.totalTokens -= uint64(fl.Length)
 	}
 
-	delete(idx.docFieldLens, internalID)
-	delete(idx.docTerms, internalID)
-	delete(idx.intToExt, internalID)
+	idx.docFieldLens[internalID] = nil
+	idx.docTerms[internalID] = nil
+	idx.intToExt[internalID] = ""
+	idx.freeIDs = append(idx.freeIDs, internalID)
 	delete(idx.extToInt, id)
 	return true
 }
@@ -585,16 +727,14 @@ func (idx *InvertedIndex) Suggest(prefix string, limit int) []string {
 	return suggestions
 }
 
-type fieldScoringCtx struct {
-	allowed      []bool
-	weights      []float64
-	avgFieldLens []float64
-	totalDocs    int
+type queryExpansion struct {
+	terms []expandedTerm
+	estDF int
 }
 
 // Search evaluates query against the index using BM25F with optional field
-// scoping, per-query field weight overrides, fuzzy expansion, and last-term
-// prefix expansion.
+// scoping, per-query field weight overrides, fuzzy expansion, last-term prefix
+// expansion, and Top-K min-heap result selection.
 func (idx *InvertedIndex) Search(query string, params SearchParams) []ScoredDoc {
 	rawTerms := idx.analyzer.Analyze(query)
 	if len(rawTerms) == 0 {
@@ -603,13 +743,31 @@ func (idx *InvertedIndex) Search(query string, params SearchParams) []ScoredDoc 
 
 	lastRawTerm := rawTerms[len(rawTerms)-1]
 
-	// Deduplicate query terms while preserving order.
-	seen := make(map[string]struct{}, len(rawTerms))
-	queryTerms := make([]string, 0, len(rawTerms))
-	for _, t := range rawTerms {
-		if _, ok := seen[t]; !ok {
-			seen[t] = struct{}{}
-			queryTerms = append(queryTerms, t)
+	// Deduplicate query terms while preserving order. Use stack-backed linear
+	// deduplication for typical short queries to avoid map allocations.
+	var termStack [8]string
+	queryTerms := termStack[:0]
+	if len(rawTerms) <= len(termStack) {
+		for _, t := range rawTerms {
+			dup := false
+			for _, existing := range queryTerms {
+				if existing == t {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				queryTerms = append(queryTerms, t)
+			}
+		}
+	} else {
+		seen := make(map[string]struct{}, len(rawTerms))
+		queryTerms = make([]string, 0, len(rawTerms))
+		for _, t := range rawTerms {
+			if _, ok := seen[t]; !ok {
+				seen[t] = struct{}{}
+				queryTerms = append(queryTerms, t)
+			}
 		}
 	}
 
@@ -617,111 +775,129 @@ func (idx *InvertedIndex) Search(query string, params SearchParams) []ScoredDoc 
 	defer idx.mu.RUnlock()
 
 	totalDocs := len(idx.extToInt)
-	if totalDocs == 0 || len(idx.fieldNames) == 0 {
+	fieldCount := len(idx.fieldNames)
+	if totalDocs == 0 || fieldCount == 0 {
 		return nil
 	}
 
-	fctx, ok := idx.buildFieldScoringCtxLocked(params, totalDocs)
-	if !ok {
+	sc := idx.getScratch()
+	defer idx.putScratch(sc)
+
+	queryStamp, fctx := sc.prepare(len(idx.intToExt), fieldCount)
+	if !idx.populateFieldScoringCtxLocked(&fctx, params, totalDocs) {
 		return nil
 	}
 
-	expandedQueries := make([][]expandedTerm, len(queryTerms))
-	for i, term := range queryTerms {
+	var expStack [8]queryExpansion
+	expandedQueries := expStack[:0]
+	if len(queryTerms) > len(expStack) {
+		expandedQueries = make([]queryExpansion, 0, len(queryTerms))
+	}
+
+	for _, term := range queryTerms {
 		allowPrefix := !params.DisablePrefix && term == lastRawTerm
-		expandedQueries[i] = idx.expandTermLocked(term, allowPrefix, params.Fuzzy)
-	}
-
-	var scores map[uint32]float64
-	if params.MatchAll {
-		scores = idx.searchANDLocked(expandedQueries, fctx)
-	} else {
-		scores = idx.searchORLocked(expandedQueries, fctx)
-	}
-
-	if len(scores) == 0 {
-		return nil
-	}
-
-	results := make([]ScoredDoc, 0, len(scores))
-	for internalID, score := range scores {
-		results = append(results, ScoredDoc{
-			ID:    idx.intToExt[internalID],
-			Score: score,
+		terms := idx.expandTermLocked(term, allowPrefix, params.Fuzzy, sc)
+		if params.MatchAll && len(terms) == 0 {
+			return nil
+		}
+		estDF := 0
+		for _, et := range terms {
+			if pl, ok := idx.postings[et.term]; ok {
+				estDF += len(pl.entries)
+			}
+		}
+		expandedQueries = append(expandedQueries, queryExpansion{
+			terms: terms,
+			estDF: estDF,
 		})
 	}
 
-	// Sort by descending score; break ties deterministically by external ID.
-	sort.Slice(results, func(i, j int) bool {
-		if results[i].Score == results[j].Score {
-			return results[i].ID < results[j].ID
-		}
-		return results[i].Score > results[j].Score
-	})
-
-	if params.Limit > 0 && len(results) > params.Limit {
-		results = results[:params.Limit]
+	if params.MatchAll && len(expandedQueries) > 1 {
+		idx.searchANDLocked(expandedQueries, &fctx, sc, queryStamp)
+	} else {
+		idx.searchORLocked(expandedQueries, &fctx, sc, queryStamp)
 	}
 
-	return results
+	if len(sc.touchedDocs) == 0 {
+		return nil
+	}
+
+	return idx.selectTopKLocked(sc.touchedDocs, sc.docScores, params.Limit)
 }
 
-func (idx *InvertedIndex) buildFieldScoringCtxLocked(params SearchParams, totalDocs int) (fieldScoringCtx, bool) {
+func (idx *InvertedIndex) populateFieldScoringCtxLocked(fctx *fieldScoringCtx, params SearchParams, totalDocs int) bool {
 	fieldCount := len(idx.fieldNames)
-	allowed := make([]bool, fieldCount)
-	weights := make([]float64, fieldCount)
-	avgLens := make([]float64, fieldCount)
+	fctx.totalDocs = totalDocs
 
 	if len(params.Fields) == 0 {
 		for fid := 0; fid < fieldCount; fid++ {
-			allowed[fid] = true
+			fctx.allowed[fid] = true
 		}
 	} else {
+		clear(fctx.allowed)
 		for _, name := range params.Fields {
 			if fid, ok := idx.fieldIDs[name]; ok {
-				allowed[fid] = true
+				fctx.allowed[fid] = true
 			}
 		}
 	}
 
 	anyActive := false
+	allAllowed := true
 	for fid := 0; fid < fieldCount; fid++ {
-		if !allowed[fid] || idx.fieldDocCounts[fid] == 0 {
-			allowed[fid] = false
+		if idx.fieldDocCounts[fid] == 0 {
+			fctx.allowed[fid] = false
+			continue
+		}
+		if !fctx.allowed[fid] {
+			allAllowed = false
 			continue
 		}
 
 		w := idx.fieldWeights[fid]
-		if override, ok := params.FieldWeights[idx.fieldNames[fid]]; ok {
-			if math.IsNaN(override) || math.IsInf(override, 0) || override <= 0 {
-				w = 0
-			} else {
-				w = override
+		if len(params.FieldWeights) > 0 {
+			if override, ok := params.FieldWeights[idx.fieldNames[fid]]; ok {
+				if math.IsNaN(override) || math.IsInf(override, 0) || override <= 0 {
+					w = 0
+				} else {
+					w = override
+				}
 			}
 		}
 		if w <= 0 {
-			allowed[fid] = false
+			fctx.allowed[fid] = false
+			allAllowed = false
 			continue
 		}
 
-		weights[fid] = w
-		avgLens[fid] = float64(idx.fieldTokens[fid]) / float64(idx.fieldDocCounts[fid])
+		fctx.weights[fid] = w
+		fctx.avgFieldLens[fid] = float64(idx.fieldTokens[fid]) / float64(idx.fieldDocCounts[fid])
 		anyActive = true
 	}
 
-	return fieldScoringCtx{
-		allowed:      allowed,
-		weights:      weights,
-		avgFieldLens: avgLens,
-		totalDocs:    totalDocs,
-	}, anyActive
+	fctx.allAllowed = allAllowed
+	return anyActive
 }
 
-func (idx *InvertedIndex) expandTermLocked(term string, allowPrefix bool, mode FuzzyMode) []expandedTerm {
-	best := make(map[string]float64)
+func (idx *InvertedIndex) expandTermLocked(term string, allowPrefix bool, mode FuzzyMode, sc *searchScratch) []expandedTerm {
+	runeLen := utf8.RuneCountInString(term)
+	needPrefix := allowPrefix && runeLen >= minPrefixRunes
+	maxDist := maxFuzzyDist(runeLen, mode)
+
+	// Fast path: exact match only avoids touching expansion maps entirely.
+	if !needPrefix && maxDist == 0 {
+		if _, ok := idx.postings[term]; !ok {
+			return nil
+		}
+		start := len(sc.expandPool)
+		sc.expandPool = append(sc.expandPool, expandedTerm{term: term, boost: exactBoost})
+		return sc.expandPool[start : start+1]
+	}
+
+	clear(sc.expandBest)
 	setBoost := func(candidate string, boost float64) {
-		if prev, ok := best[candidate]; !ok || boost > prev {
-			best[candidate] = boost
+		if prev, ok := sc.expandBest[candidate]; !ok || boost > prev {
+			sc.expandBest[candidate] = boost
 		}
 	}
 
@@ -730,10 +906,8 @@ func (idx *InvertedIndex) expandTermLocked(term string, allowPrefix bool, mode F
 		setBoost(term, exactBoost)
 	}
 
-	runeLen := utf8.RuneCountInString(term)
-
 	// 2. Prefix expansion for search-as-you-type on the final query term.
-	if allowPrefix && runeLen >= minPrefixRunes {
+	if needPrefix {
 		for _, m := range idx.trie.PrefixSearch(term, maxPrefixExpansion) {
 			if m.Term == term {
 				setBoost(m.Term, exactBoost)
@@ -744,7 +918,7 @@ func (idx *InvertedIndex) expandTermLocked(term string, allowPrefix bool, mode F
 	}
 
 	// 3. Fuzzy expansion via BK-Tree within the configured edit-distance bound.
-	if maxDist := maxFuzzyDist(runeLen, mode); maxDist > 0 {
+	if maxDist > 0 {
 		for _, m := range idx.bkTree.Search(term, maxDist, maxFuzzyExpansion) {
 			switch m.Distance {
 			case 0:
@@ -757,15 +931,15 @@ func (idx *InvertedIndex) expandTermLocked(term string, allowPrefix bool, mode F
 		}
 	}
 
-	if len(best) == 0 {
+	if len(sc.expandBest) == 0 {
 		return nil
 	}
 
-	out := make([]expandedTerm, 0, len(best))
-	for t, boost := range best {
-		out = append(out, expandedTerm{term: t, boost: boost})
+	start := len(sc.expandPool)
+	for t, boost := range sc.expandBest {
+		sc.expandPool = append(sc.expandPool, expandedTerm{term: t, boost: boost})
 	}
-	return out
+	return sc.expandPool[start:]
 }
 
 func maxFuzzyDist(runeLen int, mode FuzzyMode) int {
@@ -793,50 +967,22 @@ func maxFuzzyDist(runeLen int, mode FuzzyMode) int {
 	}
 }
 
-// termScoresLocked applies Disjunction Max BM25F scoring across all expansions
-// of a single query token and multiplies by a shared union-DF IDF so rare typos
-// (df=1) cannot outscore exact matches via an inflated IDF.
-func (idx *InvertedIndex) termScoresLocked(expanded []expandedTerm, fctx fieldScoringCtx) map[uint32]float64 {
-	bestTF := make(map[uint32]float64)
-	for _, exp := range expanded {
-		posting, ok := idx.postings[exp.term]
-		if !ok {
+func (idx *InvertedIndex) scoreFieldsLocked(docID uint32, fieldTFs []storage.FieldTF, fctx *fieldScoringCtx) float64 {
+	docLens := idx.docFieldLens[docID]
+	var pseudoTF float64
+	for _, ft := range fieldTFs {
+		if !fctx.allowed[ft.FieldID] {
 			continue
 		}
-		for docID, fieldTFs := range posting {
-			docLens := idx.docFieldLens[docID]
-			var pseudoTF float64
-			for _, ft := range fieldTFs {
-				if !fctx.allowed[ft.FieldID] {
-					continue
-				}
-				docLen := lookupFieldLen(docLens, ft.FieldID)
-				pseudoTF += idx.scorer.WeightedTF(rank.FieldTermInput{
-					TF:        int(ft.TF),
-					Weight:    fctx.weights[ft.FieldID],
-					DocLen:    docLen,
-					AvgDocLen: fctx.avgFieldLens[ft.FieldID],
-				})
-			}
-			if pseudoTF <= 0 {
-				continue
-			}
-
-			weighted := idx.scorer.Saturate(pseudoTF) * exp.boost
-			if prev, exists := bestTF[docID]; !exists || weighted > prev {
-				bestTF[docID] = weighted
-			}
-		}
+		docLen := lookupFieldLen(docLens, ft.FieldID)
+		pseudoTF += idx.scorer.WeightedTF(rank.FieldTermInput{
+			TF:        int(ft.TF),
+			Weight:    fctx.weights[ft.FieldID],
+			DocLen:    docLen,
+			AvgDocLen: fctx.avgFieldLens[ft.FieldID],
+		})
 	}
-	if len(bestTF) == 0 {
-		return nil
-	}
-
-	idf := idx.scorer.IDF(len(bestTF), fctx.totalDocs)
-	for docID, weighted := range bestTF {
-		bestTF[docID] = idf * weighted
-	}
-	return bestTF
+	return idx.scorer.Saturate(pseudoTF)
 }
 
 func lookupFieldLen(lens []storage.FieldLen, fid uint8) int {
@@ -848,56 +994,315 @@ func lookupFieldLen(lens []storage.FieldLen, fid uint8) int {
 	return 0
 }
 
-func (idx *InvertedIndex) searchORLocked(expandedQueries [][]expandedTerm, fctx fieldScoringCtx) map[uint32]float64 {
-	scores := make(map[uint32]float64)
-	for _, expList := range expandedQueries {
-		if len(expList) == 0 {
+// computeDisjunctionMaxLocked computes the highest boost-weighted BM25FNorm
+// per matching document across all expansions of a single query token into
+// sc.termTouched / sc.termBest without allocating maps.
+func (idx *InvertedIndex) computeDisjunctionMaxLocked(expanded []expandedTerm, fctx *fieldScoringCtx, sc *searchScratch) {
+	termStamp := sc.nextTermStamp()
+	termBest := sc.termBest
+	termStamps := sc.termStamps
+
+	for _, exp := range expanded {
+		pl, ok := idx.postings[exp.term]
+		if !ok {
 			continue
 		}
-		for docID, score := range idx.termScoresLocked(expList, fctx) {
-			scores[docID] += score
+		for _, entry := range pl.entries {
+			norm := idx.scoreFieldsLocked(entry.docID, entry.fields, fctx)
+			if norm <= 0 {
+				continue
+			}
+			weighted := norm * exp.boost
+			docID := entry.docID
+			if termStamps[docID] != termStamp {
+				termStamps[docID] = termStamp
+				termBest[docID] = weighted
+				sc.termTouched = append(sc.termTouched, docID)
+			} else if weighted > termBest[docID] {
+				termBest[docID] = weighted
+			}
 		}
 	}
-	return scores
 }
 
-func (idx *InvertedIndex) searchANDLocked(expandedQueries [][]expandedTerm, fctx fieldScoringCtx) map[uint32]float64 {
-	termMaps := make([]map[uint32]float64, len(expandedQueries))
-	for i, expList := range expandedQueries {
-		if len(expList) == 0 {
-			return nil
+func (idx *InvertedIndex) searchORLocked(queries []queryExpansion, fctx *fieldScoringCtx, sc *searchScratch, queryStamp uint32) {
+	docScores := sc.docScores
+	docStamps := sc.docStamps
+
+	for _, qe := range queries {
+		if len(qe.terms) == 0 {
+			continue
 		}
-		m := idx.termScoresLocked(expList, fctx)
-		if len(m) == 0 {
-			return nil
-		}
-		termMaps[i] = m
-	}
 
-	// Intersect starting from the smallest candidate set to minimize lookups.
-	sort.Slice(termMaps, func(i, j int) bool {
-		return len(termMaps[i]) < len(termMaps[j])
-	})
-
-	scores := make(map[uint32]float64)
-	base := termMaps[0]
-	for docID, baseScore := range base {
-		matchedAll := true
-		totalScore := baseScore
-
-		for _, m := range termMaps[1:] {
-			s, ok := m[docID]
-			if !ok {
-				matchedAll = false
-				break
+		// Fast path: single expansion with all active fields allowed avoids the
+		// intermediate Disjunction Max buffer because every posting matches.
+		if len(qe.terms) == 1 && fctx.allAllowed {
+			exp := qe.terms[0]
+			pl, ok := idx.postings[exp.term]
+			if !ok || len(pl.entries) == 0 {
+				continue
 			}
-			totalScore += s
+			scale := idx.scorer.IDF(len(pl.entries), fctx.totalDocs) * exp.boost
+			for _, entry := range pl.entries {
+				docID := entry.docID
+				score := scale * idx.scoreFieldsLocked(docID, entry.fields, fctx)
+				if docStamps[docID] != queryStamp {
+					docStamps[docID] = queryStamp
+					docScores[docID] = score
+					sc.touchedDocs = append(sc.touchedDocs, docID)
+				} else {
+					docScores[docID] += score
+				}
+			}
+			continue
 		}
 
-		if matchedAll {
-			scores[docID] = totalScore
+		idx.computeDisjunctionMaxLocked(qe.terms, fctx, sc)
+		if len(sc.termTouched) == 0 {
+			continue
+		}
+
+		idf := idx.scorer.IDF(len(sc.termTouched), fctx.totalDocs)
+		termBest := sc.termBest
+		for _, docID := range sc.termTouched {
+			score := idf * termBest[docID]
+			if docStamps[docID] != queryStamp {
+				docStamps[docID] = queryStamp
+				docScores[docID] = score
+				sc.touchedDocs = append(sc.touchedDocs, docID)
+			} else {
+				docScores[docID] += score
+			}
 		}
 	}
+}
 
-	return scores
+func (idx *InvertedIndex) searchANDLocked(queries []queryExpansion, fctx *fieldScoringCtx, sc *searchScratch, queryStamp uint32) {
+	// Insertion-sort query terms by estimated DF ascending to intersect from the smallest set first.
+	for i := 1; i < len(queries); i++ {
+		cur := queries[i]
+		j := i - 1
+		for j >= 0 && queries[j].estDF > cur.estDF {
+			queries[j+1] = queries[j]
+			j--
+		}
+		queries[j+1] = cur
+	}
+
+	docScores := sc.docScores
+	docStamps := sc.docStamps
+	docCounts := sc.docMatchCounts
+
+	for qi, qe := range queries {
+		if len(qe.terms) == 0 {
+			sc.touchedDocs = sc.touchedDocs[:0]
+			return
+		}
+		wantPrev := uint32(qi)
+		nextCount := wantPrev + 1
+
+		// Fast path: single expansion with all active fields allowed.
+		if len(qe.terms) == 1 && fctx.allAllowed {
+			exp := qe.terms[0]
+			pl, ok := idx.postings[exp.term]
+			if !ok || len(pl.entries) == 0 {
+				sc.touchedDocs = sc.touchedDocs[:0]
+				return
+			}
+			scale := idx.scorer.IDF(len(pl.entries), fctx.totalDocs) * exp.boost
+
+			if qi == 0 {
+				for _, entry := range pl.entries {
+					docID := entry.docID
+					docStamps[docID] = queryStamp
+					docScores[docID] = scale * idx.scoreFieldsLocked(docID, entry.fields, fctx)
+					docCounts[docID] = 1
+					sc.touchedDocs = append(sc.touchedDocs, docID)
+				}
+				continue
+			}
+
+			// Adaptive intersection: probe surviving candidates when much smaller than the posting list.
+			if len(sc.touchedDocs)*4 < len(pl.entries) {
+				w := 0
+				for _, docID := range sc.touchedDocs {
+					pidx, exists := pl.pos[docID]
+					if !exists {
+						continue
+					}
+					entry := pl.entries[pidx]
+					docScores[docID] += scale * idx.scoreFieldsLocked(docID, entry.fields, fctx)
+					docCounts[docID] = nextCount
+					sc.touchedDocs[w] = docID
+					w++
+				}
+				sc.touchedDocs = sc.touchedDocs[:w]
+				if w == 0 {
+					return
+				}
+				continue
+			}
+
+			for _, entry := range pl.entries {
+				docID := entry.docID
+				if docStamps[docID] != queryStamp || docCounts[docID] != wantPrev {
+					continue
+				}
+				docScores[docID] += scale * idx.scoreFieldsLocked(docID, entry.fields, fctx)
+				docCounts[docID] = nextCount
+			}
+			w := 0
+			for _, docID := range sc.touchedDocs {
+				if docCounts[docID] == nextCount {
+					sc.touchedDocs[w] = docID
+					w++
+				}
+			}
+			sc.touchedDocs = sc.touchedDocs[:w]
+			if w == 0 {
+				return
+			}
+			continue
+		}
+
+		// General path: multiple expansions or field scoping require exact union-DF IDF.
+		idx.computeDisjunctionMaxLocked(qe.terms, fctx, sc)
+		if len(sc.termTouched) == 0 {
+			sc.touchedDocs = sc.touchedDocs[:0]
+			return
+		}
+
+		idf := idx.scorer.IDF(len(sc.termTouched), fctx.totalDocs)
+		termBest := sc.termBest
+
+		if qi == 0 {
+			for _, docID := range sc.termTouched {
+				docStamps[docID] = queryStamp
+				docScores[docID] = idf * termBest[docID]
+				docCounts[docID] = 1
+				sc.touchedDocs = append(sc.touchedDocs, docID)
+			}
+			continue
+		}
+
+		for _, docID := range sc.termTouched {
+			if docStamps[docID] != queryStamp || docCounts[docID] != wantPrev {
+				continue
+			}
+			docScores[docID] += idf * termBest[docID]
+			docCounts[docID] = nextCount
+		}
+		w := 0
+		for _, docID := range sc.touchedDocs {
+			if docCounts[docID] == nextCount {
+				sc.touchedDocs[w] = docID
+				w++
+			}
+		}
+		sc.touchedDocs = sc.touchedDocs[:w]
+		if w == 0 {
+			return
+		}
+	}
+}
+
+// selectTopKLocked selects up to limit highest-scoring documents with
+// deterministic tie-breaking (descending score, ascending external ID).
+// When 0 < limit < len(touched), it uses an allocation-free binary min-heap
+// of size limit in O(M log K) time instead of sorting all M candidates.
+func (idx *InvertedIndex) selectTopKLocked(touched []uint32, docScores []float64, limit int) []ScoredDoc {
+	n := len(touched)
+	if n == 0 {
+		return nil
+	}
+
+	if limit <= 0 || limit >= n {
+		results := make([]ScoredDoc, n)
+		for i, docID := range touched {
+			results[i] = ScoredDoc{
+				ID:    idx.intToExt[docID],
+				Score: docScores[docID],
+			}
+		}
+		sort.Slice(results, func(i, j int) bool {
+			if results[i].Score == results[j].Score {
+				return results[i].ID < results[j].ID
+			}
+			return results[i].Score > results[j].Score
+		})
+		return results
+	}
+
+	h := make([]ScoredDoc, 0, limit)
+	for _, docID := range touched {
+		score := docScores[docID]
+		if len(h) < limit {
+			h = append(h, ScoredDoc{
+				ID:    idx.intToExt[docID],
+				Score: score,
+			})
+			siftUpMin(h, len(h)-1)
+			continue
+		}
+
+		// Fast-path rejection skips external ID lookup when score is strictly worse than heap root.
+		if score < h[0].Score {
+			continue
+		}
+		extID := idx.intToExt[docID]
+		if score == h[0].Score && extID >= h[0].ID {
+			continue
+		}
+		h[0] = ScoredDoc{
+			ID:    extID,
+			Score: score,
+		}
+		siftDownMin(h, 0, limit)
+	}
+
+	// Extract in-place from worst to best so h[0] holds the top-ranked result.
+	for end := len(h) - 1; end > 0; end-- {
+		h[0], h[end] = h[end], h[0]
+		siftDownMin(h, 0, end)
+	}
+
+	return h
+}
+
+// isWorseHit reports whether a ranks strictly lower than b under the
+// deterministic result order (higher Score wins; ties break by smaller ID).
+func isWorseHit(a, b ScoredDoc) bool {
+	if a.Score == b.Score {
+		return a.ID > b.ID
+	}
+	return a.Score < b.Score
+}
+
+func siftUpMin(h []ScoredDoc, i int) {
+	for i > 0 {
+		parent := (i - 1) / 2
+		if !isWorseHit(h[i], h[parent]) {
+			break
+		}
+		h[i], h[parent] = h[parent], h[i]
+		i = parent
+	}
+}
+
+func siftDownMin(h []ScoredDoc, i, n int) {
+	for {
+		left := 2*i + 1
+		if left >= n {
+			break
+		}
+		worst := left
+		if right := left + 1; right < n && isWorseHit(h[right], h[left]) {
+			worst = right
+		}
+		if !isWorseHit(h[worst], h[i]) {
+			break
+		}
+		h[i], h[worst] = h[worst], h[i]
+		i = worst
+	}
 }
