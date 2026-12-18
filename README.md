@@ -154,13 +154,13 @@ The `matn` command provides tools for managing indexes without writing additiona
 ### Install the Go Library
 
 ```bash
-go get github.com/rexagamer/matn@v1.0.0
+go get github.com/rexagamer/matn@v1.0.1
 ```
 
 ### Install the CLI
 
 ```bash
-go install github.com/rexagamer/matn/cmd/matn@v1.0.0
+go install github.com/rexagamer/matn/cmd/matn@v1.0.1
 ```
 
 ### Download Prebuilt Binaries
